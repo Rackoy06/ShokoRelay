@@ -2,7 +2,7 @@ name: Lint & Format
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, shoko-groups]
 
 permissions:
   contents: read
@@ -77,3 +77,18 @@ jobs:
           npm install --save-dev prettier prettier-plugin-css-order
           npx prettier --check "Dashboard/**/*.js" "Dashboard/**/*.css" --plugin prettier-plugin-css-order
           npx prettier --check "Dashboard/**/*.cshtml" --parser html
+
+  test:
+    name: Run Release Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Run Release tests
+        run: dotnet test ShokoRelay.Tests/ShokoRelay.Tests.csproj -c Release

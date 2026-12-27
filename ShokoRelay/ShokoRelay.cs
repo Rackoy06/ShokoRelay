@@ -122,8 +122,22 @@ public class ShokoRelay : BackgroundService
     private readonly ILogger<ShokoRelay> _logger;
     private static ConfigProvider? s_configProvider;
 
+    /// <summary>Optional settings override used by unit tests.</summary>
+    private static RelayConfig? s_testSettings;
+
+    /// <summary>Optional cache directory override used by unit tests.</summary>
+    private static string? s_testCacheDirectory;
+
     /// <summary>Access current plugin settings.</summary>
-    public static RelayConfig Settings => s_configProvider?.GetEffectiveSettings() ?? new RelayConfig();
+    public static RelayConfig Settings => s_testSettings ?? s_configProvider?.GetEffectiveSettings() ?? new RelayConfig();
+
+    /// <summary>Installs a settings object for unit tests, or clears the override when <paramref name="settings"/> is <c>null</c>.</summary>
+    /// <param name="settings">The settings to expose through <see cref="Settings"/>, or <c>null</c> to restore normal resolution.</param>
+    internal static void SetTestSettings(RelayConfig? settings) => s_testSettings = settings;
+
+    /// <summary>Installs a cache directory for unit tests, or clears the override when <paramref name="cacheDirectory"/> is <c>null</c>.</summary>
+    /// <param name="cacheDirectory">The cache directory to expose through <see cref="CacheDirectory"/>, or <c>null</c> to restore normal resolution.</param>
+    internal static void SetTestCacheDirectory(string? cacheDirectory) => s_testCacheDirectory = cacheDirectory;
 
     /// <summary>Access the Shoko server base URL.</summary>
     public static string ServerBaseUrl => s_configProvider?.ServerBaseUrl ?? "http://localhost:8111";
@@ -132,7 +146,7 @@ public class ShokoRelay : BackgroundService
     public static string ConfigDirectory => s_configProvider?.ConfigDirectory ?? string.Empty;
 
     /// <summary>Access the plugin cache directory.</summary>
-    public static string CacheDirectory => s_configProvider?.CacheDirectory ?? string.Empty;
+    public static string CacheDirectory => s_testCacheDirectory ?? s_configProvider?.CacheDirectory ?? string.Empty;
 
     /// <summary>Access the plugin reports directory.</summary>
     public static string ReportsDirectory => s_configProvider?.ReportsDirectory ?? string.Empty;
@@ -159,6 +173,9 @@ public class ShokoRelay : BackgroundService
 
     /// <summary>Returns whether TMDB episode numbering should be used, forced to true if TMDB auto-merging is enabled.</summary>
     public static bool EnforceTmdbNumbering => Settings.Advanced.TmdbEpNumbering || Settings.Advanced.MergeTmdbSeries;
+
+    /// <summary>Returns whether Shoko groups should be presented as a single Plex show with one season per series.</summary>
+    public static bool UseShokoGroupStructure => Settings.Advanced.UseShokoGroupStructure;
 
     /// <summary>Initializes the Relay hosted service.</summary>
     /// <param name="watcher">VFS filesystem event watcher.</param>

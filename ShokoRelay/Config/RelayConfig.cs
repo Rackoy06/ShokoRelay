@@ -603,6 +603,12 @@ public class AdvancedConfig
     [VfsRebuild]
     public bool MergeTmdbSeries { get; set; } = false;
 
+    /// <summary>Whether to present each multi-series Shoko group as one Plex show with a season per series.</summary>
+    [Display(Name = "Use Shoko Group Structure", Description = "Enable to present each Shoko group as one Plex show, with every series in the group as a season in Shoko's group order")]
+    [DefaultValue(false)]
+    [VfsRebuild]
+    public bool UseShokoGroupStructure { get; set; } = false;
+
     /// <summary>Whether to apply TMDB numbering to the VFS and metadata.</summary>
     [Display(Name = "TMDB Episode Numbering", Description = "Enable to apply TMDB episode numbering to the provider and VFS")]
     [DefaultValue(true)]
