@@ -2,7 +2,7 @@ name: Lint & Format
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, shoko-groups]
 
 permissions:
   contents: read
@@ -29,8 +29,11 @@ jobs:
         run: |
           set -e
 
-          # Run the check and capture the raw output safely
-          output=$(dotnet csharpier --check . 2>&1 || true)
+          # Run the supported CSharpier 1.4.3 check and keep its real exit status
+          set +e
+          output=$(dotnet csharpier check . 2>&1)
+          csharpier_status=$?
+          set -e
           echo "$output" > csharpier-output.txt
           echo "$output"
 
@@ -46,20 +49,21 @@ jobs:
 
           # Parse the output to emit GitHub workflow annotations and populate the summary
           while IFS= read -r line; do
+            line=${line%$'\r'}
             if [[ "$line" =~ ^Error\ (.+)\ -\ Was\ not\ formatted\.$ ]]; then
               current_file="${BASH_REMATCH[1]}"
               current_line="1"
             elif [[ "$line" =~ Expected:\ Around\ Line\ ([0-9]+) ]]; then
               current_line="${BASH_REMATCH[1]}"
-              echo "::error file=$current_file,line=$current_line::File is not formatted correctly. Run 'dotnet csharpier .' locally to fix."
+              echo "::error file=$current_file,line=$current_line::File is not formatted correctly. Run 'dotnet csharpier format .' locally to fix."
               echo "| $current_file | $current_line |" >> "$summary_file"
             fi
           done < csharpier-output.txt
 
-          # If errors were found, append help text, write to step summary, and fail cleanly
-          if grep -q '^Error ' csharpier-output.txt; then
+          # Fail if CSharpier itself failed or reported unformatted files
+          if [ "$csharpier_status" -ne 0 ] || grep -q '^Error ' csharpier-output.txt; then
             echo "" >> "$summary_file"
-            echo "Please run \`dotnet csharpier .\` locally on your machine to fix these formatting issues automatically." >> "$summary_file"
+            echo "Please run \`dotnet csharpier format .\` locally on your machine to fix these formatting issues automatically." >> "$summary_file"
             cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -68,7 +72,7 @@ jobs:
         run: dotnet format analyzers --verify-no-changes --severity warn --verbosity normal
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -77,3 +81,18 @@ jobs:
           npm install --save-dev prettier prettier-plugin-css-order
           npx prettier --check "Dashboard/**/*.js" "Dashboard/**/*.css" --plugin prettier-plugin-css-order
           npx prettier --check "Dashboard/**/*.cshtml" --parser html
+
+  test:
+    name: Run Release Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Run Release tests
+        run: dotnet test ShokoRelay.Tests/ShokoRelay.Tests.csproj -c Release
