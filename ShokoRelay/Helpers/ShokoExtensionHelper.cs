@@ -13,7 +13,7 @@ public static class ShokoExtensionHelper
     /// <returns>A Plex-compatible GUID string.</returns>
     public static string GetPlexGuid(this ISeries series, string? agentScheme = null) => $"{agentScheme ?? ShokoRelayConstants.AgentScheme}://show/{series.ID.ID}";
 
-    /// <summary>Gets the primary Shoko series ID according to VFS override groups and TMDB configuration.</summary>
+    /// <summary>Gets the primary Shoko series ID according to VFS override groups, Shoko group mapping, and TMDB configuration.</summary>
     /// <param name="series">The series metadata.</param>
     /// <param name="metadataService">The metadata service used for override resolution.</param>
     /// <returns>The resolved primary Shoko series ID.</returns>

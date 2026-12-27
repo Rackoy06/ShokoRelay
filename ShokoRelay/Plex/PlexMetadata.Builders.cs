@@ -356,7 +356,7 @@ public partial class PlexMetadata
     /// <param name="languageSetting">The prioritized language setting string for series fallback.</param>
     /// <returns>The resolved image URL, or <c>null</c> if none exists.</returns>
     private static string? GetCollectionImageUrl(IShokoGroup? group, ISeries primarySeries, ImageEntityType type, string languageSetting) =>
-        group.GetPreferredOwnImage(type) is { } groupImage ? ImageHelper.GetImageUrl(groupImage) : primarySeries.GetPreferredImageUrl(type, languageSetting);
+        MetadataPriority.ResolveGroupShokoImage(group, type) is { } groupImage ? ImageHelper.GetImageUrl(groupImage) : primarySeries.GetPreferredImageUrl(type, languageSetting);
 
     /// <summary>Build an array of ImageInfo records for a collection, prioritizing any preferred image set on the Shoko group before falling back to its primary series.</summary>
     /// <param name="group">The Shoko group metadata.</param>
@@ -369,7 +369,7 @@ public partial class PlexMetadata
     {
         IEnumerable<ImageInfo> Project(ImageEntityType type, string kind)
         {
-            var groupImage = group.GetPreferredOwnImage(type);
+            var groupImage = MetadataPriority.ResolveGroupShokoImage(group, type);
             if (groupImage != null && !addEveryImage)
                 return [ImageHelper.CreateImageInfo(groupImage, title, kind, forceRemote: false)];
 
@@ -407,9 +407,16 @@ public partial class PlexMetadata
         if (isStandaloneMovie && (isMultiEpisodeFile ?? IsMultiEpisodeMovieFile(episode)))
             return resolvedSeriesTitle;
 
-        string raw = TextHelper.GetTitleByLanguage(episode, Settings.EpisodeTitleLanguage);
+        string raw = episode.PreferredTitle?.Value is { Length: > 0 } preferredEpisodeTitle ? preferredEpisodeTitle : TextHelper.GetTitleByLanguage(episode, Settings.EpisodeTitleLanguage);
+        bool explicitPreferredEpisodeTitle = MetadataPriority.IsExplicitPreferredEpisodeTitle(
+            episode.PreferredTitle?.Value,
+            episode.PreferredTitle?.Source == MetadataSource.User,
+            episode.PreferredTitle?.Preference ?? default,
+            !string.IsNullOrWhiteSpace(raw) && TextHelper.DefaultTitleRegex().IsMatch(raw)
+        );
         if (
-            tmdbMovie != null
+            !explicitPreferredEpisodeTitle
+            && tmdbMovie != null
             && (string.IsNullOrWhiteSpace(raw) || TextHelper.IsAmbiguousTitle(raw) || TextHelper.DefaultTitleRegex().IsMatch(raw))
             && TextHelper.GetTitleByLanguage(tmdbMovie, Settings.SeriesTitleLanguage) is { Length: > 0 } tmdbMovieTitle
         )
@@ -448,9 +455,10 @@ public partial class PlexMetadata
         thumbUrl = defaultThumb;
 
         var imagesArray = ImageHelper.GenerateImageArray(seriesImages, title, addEveryImage, imageLanguage).ToList();
+        bool hasPreferredShokoPoster = MetadataPriority.GetPreferredImage(seriesImages, ImageEntityType.Primary) != null || MetadataPriority.GetPreferredImage(movieImages, ImageEntityType.Primary) != null;
 
-        // For multi-part movies, attempt to fetch a unique TMDB poster matching the language setting instead of repeating the default series poster
-        if (episodeNumber > 1 && movieImages != null)
+        // For multi-part movies, use a unique TMDB poster only when Shoko has no preferred poster of its own
+        if (episodeNumber > 1 && movieImages != null && !hasPreferredShokoPoster)
         {
             var tmdbImages = ImageHelper.FilterImagesByLanguage(movieImages.GetAvailableImages(ImageEntityType.Primary), imageLanguage, true).ToList();
             var uniqueImage = tmdbImages.FirstOrDefault(image => ImageHelper.GetImageUrl(image) != defaultThumb);

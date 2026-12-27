@@ -56,6 +56,11 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
 
         // Refresh the override cache to catch any link changes made in Shoko since the last operation. This includes VFS Overrides and if MergeTmdbSeries is enabled auto merged TMDB series as well.
         OverrideHelper.Reload();
+        GroupMappingHelper.Warm(metadataService);
+        foreach (string warning in GroupMappingHelper.GetBuildWarnings())
+            logger.LogWarning("VFS: {Warning}", warning);
+        foreach (string warning in OverrideHelper.GetActiveGroupConflictWarnings(metadataService))
+            logger.LogWarning("VFS: {Warning}", warning);
 
         var (stopwatch, created, skipped, seriesProcessed, planned) = (Stopwatch.StartNew(), 0, 0, 0, 0);
         var (videoLinks, sidecarLinks, extraLinks, hardlinks, symlinks) = (0, 0, 0, 0, 0);
@@ -101,16 +106,16 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
             foreach (var baseGroup in folders.GroupBy(folder => VfsShared.ResolveVfsBasePath(folder) ?? VfsShared.TrimRoot(folder.Path)!, VfsShared.PathComparer))
             {
                 bool isVfsEnabled = baseGroup.Any(VfsShared.IsVfsEnabledFolder);
-                CleanVfsRoot(Path.Combine(baseGroup.Key, rootName), cleanupDetails, recreate: isVfsEnabled);
-                CleanVfsRoot(Path.Combine(baseGroup.Key, movieRootName), cleanupDetails, true, doMovie && isVfsEnabled);
+                CleanVfsRootAndForgetOwnership(Path.Combine(baseGroup.Key, rootName), cleanupDetails, recreate: isVfsEnabled);
+                CleanVfsRootAndForgetOwnership(Path.Combine(baseGroup.Key, movieRootName), cleanupDetails, true, doMovie && isVfsEnabled);
             }
 
             var activeBases = folders.Select(folder => VfsShared.ResolveVfsBasePath(folder) ?? VfsShared.TrimRoot(folder.Path)!).ToHashSet(VfsShared.PathComparer);
             foreach (var managedRoot in folders.Select(folder => VfsShared.TrimRoot(folder.Path)!).Distinct(VfsShared.PathComparer))
                 if (!activeBases.Contains(managedRoot))
                 {
-                    CleanVfsRoot(Path.Combine(managedRoot, rootName), cleanupDetails, recreate: false);
-                    CleanVfsRoot(Path.Combine(managedRoot, movieRootName), cleanupDetails, true, recreate: false);
+                    CleanVfsRootAndForgetOwnership(Path.Combine(managedRoot, rootName), cleanupDetails, recreate: false);
+                    CleanVfsRootAndForgetOwnership(Path.Combine(managedRoot, movieRootName), cleanupDetails, true, recreate: false);
                 }
         }
 
@@ -139,25 +144,29 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
             seriesList = metadataService.GetAllShokoSeries() ?? [];
 
         int consolidatedCount = 0;
+        var pendingSecondaryPrunes = new List<(int PrimaryId, int SecondaryId, bool PruneMovies)>();
+        var successfulPrimaryIds = new ConcurrentDictionary<int, byte>();
 
-        if (EnforceTmdbNumbering)
+        if (MergeSeriesForVfs)
         {
             // Group by primary ID and count how many secondary series are being merged
             var grouped = seriesList.GroupBy(series => OverrideHelper.GetPrimary(series.LocalID, metadataService)).ToList();
             seriesList = [.. grouped.Select(group => metadataService.GetShokoSeriesByID(group.Key) ?? group.First())];
             consolidatedCount = seriesList.Sum(series => Math.Max(0, OverrideHelper.GetGroup(series.LocalID, metadataService).Count - 1));
 
-            // Remove stale secondary series entries from the blueprint (and disk on filtered builds) when series are merged via overrides
+            // Record stale secondary folders, but wait until the replacement primary mapping has been built before deleting them
             foreach (var primarySeries in seriesList)
             {
                 int primaryId = primarySeries.LocalID;
-                bool doMovie = MapHelper.IsMovie(primarySeries) && Settings.Advanced.MovieGenerationMode != MovieGenerationMode.Disabled;
+                bool mappedGroup = UseShokoGroupStructure && GroupMappingHelper.IsMappedSeries(primarySeries, metadataService);
+                bool primaryKeepsMovieFolders = MapHelper.IsMovie(primarySeries) && Settings.Advanced.MovieGenerationMode != MovieGenerationMode.Disabled;
+                var prunePolicy = GroupMappingHelper.GetSecondaryPrunePolicy(UseShokoGroupStructure, mappedGroup, isCleanBuild, isFiltered, primaryKeepsMovieFolders);
                 foreach (int secondaryId in OverrideHelper.GetGroup(primaryId, metadataService).Where(id => id != primaryId))
                 {
                     foreach (var rootDict in blueprint.Values)
                         rootDict.TryRemove(secondaryId, out _);
-                    if (isFiltered)
-                        PruneSeries(rootName, secondaryId, errorsBag.Add, pruneStandard: true, pruneMovies: !doMovie);
+                    if (prunePolicy.ShouldPrune)
+                        pendingSecondaryPrunes.Add((primaryId, secondaryId, prunePolicy.PruneMovies));
                 }
             }
         }
@@ -228,7 +237,11 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
                                     new VfsBlueprintSeries(
                                         folderId,
                                         series.AnidbAnimeID,
-                                        TextHelper.ResolveFullSeriesTitles(series).DisplayTitle,
+                                        (
+                                            GroupMappingHelper.TryGetMappedGroup(series, metadataService) is { } mappedGroup
+                                                ? TextHelper.ResolveMappedShowTitles(series, mappedGroup)
+                                                : TextHelper.ResolveFullSeriesTitles(series)
+                                        ).DisplayTitle,
                                         rootFiles.OrderBy(file => file.Key).Select(file => new VfsBlueprintFile(file.Key, file.Value)),
                                         seasonMap
                                             .OrderBy(seasonEntry => GetSeasonSortKey(seasonEntry.Key))
@@ -271,6 +284,8 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
                     foreach (var error in seriesErrors)
                         errorsBag.Add(error);
                     Interlocked.Increment(ref seriesProcessed);
+                    if (seriesErrors.Count == 0)
+                        successfulPrimaryIds.TryAdd(series.GetPrimaryId(metadataService), 0);
                     itemProgress.Increment();
                 }
                 catch (Exception exception)
@@ -286,6 +301,17 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
             if (seriesProcessed > 0)
                 VfsShared.SaveBlueprint(blueprint);
             throw;
+        }
+
+        foreach (var (primaryId, secondaryId, pruneMovies) in pendingSecondaryPrunes)
+        {
+            if (!successfulPrimaryIds.ContainsKey(primaryId))
+            {
+                logger.LogWarning("VFS: Leaving secondary folder {SecondaryId} in place because primary series {PrimaryId} did not rebuild successfully", secondaryId, primaryId);
+                continue;
+            }
+
+            PruneSeries(rootName, secondaryId, errorsBag.Add, pruneStandard: true, pruneMovies: pruneMovies);
         }
 
         stopwatch.Stop(); // Capture total elapsed time here
@@ -348,17 +374,19 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
         Dictionary<string, int> PerRootLinks
     ) BuildSeries(IShokoSeries series, string rootFolderName, bool cleanRoot, bool isFiltered, HashSet<string> ignoredFolders, VfsBuildSession session, Action<string, string, string, string?>? onLink = null)
     {
-        var (displayTitle, _, _) = TextHelper.ResolveFullSeriesTitles(series);
+        var (displayTitle, _, _) = GroupMappingHelper.TryGetMappedGroup(series, metadataService) is { } mappedGroup
+            ? TextHelper.ResolveMappedShowTitles(series, mappedGroup)
+            : TextHelper.ResolveFullSeriesTitles(series);
         int folderId = series.GetPrimaryId(metadataService);
         var buildSettings = session.SettingsSnapshot;
         string movieRootName = session.MovieRootFolderName;
 
         var overrideSeries = session.OverrideSeriesCache.GetOrAdd(folderId, id =>
-            [.. (session.EnforceTmdb ? OverrideHelper.GetGroup(id, metadataService) : [id]).Select(metadataService.GetShokoSeriesByID).OfType<IShokoSeries>()]
+            [.. (session.MergeSeries ? OverrideHelper.GetGroup(id, metadataService) : [id]).Select(metadataService.GetShokoSeriesByID).OfType<IShokoSeries>()]
         );
 
         // Retrieve the files and episode mappings for a series, leveraging the build-session cache
-        var fileData = !session.EnforceTmdb
+        var fileData = !session.MergeSeries
             ? session.SeriesFileDataCache.GetOrAdd(series.LocalID, _ => MapHelper.GetSeriesFileData(series, metadataService))
             : session.SeriesFileDataCache.GetOrAdd(folderId, _ =>
                 overrideSeries.Count <= 1
@@ -459,6 +487,9 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
         if (!state.SkipCheck)
             CleanupOrphanedFilesAndFolders(state.ResolvedVfsSeriesPaths, state.ExpectedFiles, session);
 
+        foreach (string seriesPath in state.ResolvedVfsSeriesPaths)
+            VfsArtworkOwnership.ReconcileSeriesOwnership(seriesPath, state.ExpectedFiles, fileSystem, state.VideoBaseNames);
+
         return (state.Created, state.Skipped, state.SkippedDetails, state.Errors, state.Planned, state.VideoLinks, state.SidecarLinks, state.ExtraLinks, state.Hardlinks, state.Symlinks, state.PerRootLinks);
     }
 
@@ -466,45 +497,62 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
 
     #region Internal Helpers
 
+    /// <summary>Cleans a VFS root and, only after that cleanup succeeds, discards ownership records for the removed tree.</summary>
+    /// <param name="path">The absolute path of the root directory to clean.</param>
+    /// <param name="cleanupDetails">The tracking list for cleanups.</param>
+    /// <param name="isMovieRoot">Whether this root is the standalone movies directory.</param>
+    /// <param name="recreate">Whether to recreate the empty directory and .ignore file after cleanup.</param>
+    private void CleanVfsRootAndForgetOwnership(string path, List<RootCleanupDetails> cleanupDetails, bool isMovieRoot = false, bool recreate = true)
+    {
+        if (!fileSystem.DirectoryExists(path))
+        {
+            VfsArtworkOwnership.ForgetLedgersUnderRoot(path);
+            return;
+        }
+
+        if (CleanVfsRoot(path, cleanupDetails, isMovieRoot, recreate))
+            VfsArtworkOwnership.ForgetLedgersUnderRoot(path);
+    }
+
     /// <summary>Safely purges the contents and removes a root VFS directory.</summary>
     /// <param name="path">The absolute path of the root directory to clean.</param>
     /// <param name="cleanupDetails">The tracking list for cleanups.</param>
     /// <param name="isMovieRoot">Whether this root is the standalone movies directory.</param>
     /// <param name="recreate">Whether to recreate the empty directory and .ignore file after cleanup.</param>
-    private void CleanVfsRoot(string path, List<RootCleanupDetails> cleanupDetails, bool isMovieRoot = false, bool recreate = true)
+    /// <returns><c>true</c> when the root was removed or was already absent; otherwise, <c>false</c>.</returns>
+    private bool CleanVfsRoot(string path, List<RootCleanupDetails> cleanupDetails, bool isMovieRoot = false, bool recreate = true)
     {
-        if (Settings.Advanced.DisableVfsGeneration || !fileSystem.DirectoryExists(path))
-            return;
+        if (Settings.Advanced.DisableVfsGeneration)
+            return false;
+        if (!fileSystem.DirectoryExists(path))
+            return true;
 
-        if (!IsSafeToDelete(path))
+        if (!IsSafeToDelete(path) || VfsSafeDelete.IsFilesystemRoot(path))
         {
             logger.LogWarning("VFS: Refusing to delete unsafe path -> {Path}", path);
-            return;
+            return false;
         }
 
-        // Safety verification: Prevent wiping user media if VfsRootPath was accidentally set to an existing non-VFS media directory
+        // A regular .ignore marker identifies a Relay VFS root. File deletion still requires verified ownership.
         string marker = Path.Combine(path, ".ignore");
-        if (!fileSystem.FileExists(marker) && fileSystem.GetFileSystemEntries(path).Any(entry => !entry.IsSymbolicLink))
+        if (!VfsSafeDelete.IsRegularFile(marker))
         {
-            logger.LogError("VFS: Aborting cleanup! Path '{Path}' contains non-symlink data and lacks a .ignore marker. Verify VFS Root Path settings.", path);
-            return;
+            logger.LogError("VFS: Aborting cleanup! Path '{Path}' lacks a regular .ignore marker. Verify VFS Root Path settings.", path);
+            return false;
         }
 
         try
         {
             var cleanStopwatch = Stopwatch.StartNew();
-            Parallel.ForEach(fileSystem.GetDirectoryEntries(path), DefaultParallelOptions(), entry =>
+            bool cleaned = VfsArtworkOwnership.RemoveOwnedEntries(path, fileSystem, logger);
+            bool leftover = VfsSafeDelete.EnumerateEntriesWithoutFollowing(path).Any(entry => !string.Equals(Path.GetFileName(entry), ".ignore", VfsShared.PathComparison));
+            if (!cleaned || leftover)
             {
-                try
-                {
-                    if (entry.IsSymbolicLink)
-                        VfsShared.DeleteSymbolicLink(fileSystem, entry.Path);
-                    else
-                        fileSystem.DeleteDirectory(entry.Path, true);
-                }
-                catch { }
-            });
-            fileSystem.DeleteDirectory(path, true);
+                logger.LogWarning("VFS: Preserving leftover content in '{Path}' because Relay ownership could not be established for every entry.", path);
+                return false;
+            }
+
+            VfsSafeDelete.DeleteDirectoryTree(path);
             cleanupDetails.Add(new RootCleanupDetails(path, cleanStopwatch.ElapsedMilliseconds));
             logger.LogInformation("VFS: Cleaned {Type}root folder -> '{Path}' in {Elapsed}ms", isMovieRoot ? "movie " : "", path, cleanStopwatch.ElapsedMilliseconds);
             if (recreate)
@@ -512,11 +560,51 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
                 fileSystem.CreateDirectory(path);
                 WriteIgnoreMarker(path);
             }
+
+            if (!recreate)
+                return !fileSystem.DirectoryExists(path);
+
+            return fileSystem.DirectoryExists(path) && !fileSystem.GetDirectoryPaths(path).Any();
         }
         catch (Exception exception)
         {
             logger.LogWarning(exception, "VFS: Failed to clean {Type}root -> {Path}", isMovieRoot ? "movie " : "", path);
+            return false;
         }
+    }
+
+    /// <summary>Removes verified Relay-owned entries from a managed VFS folder and deletes the folder only when it is empty.</summary>
+    /// <param name="path">The managed series or movie folder.</param>
+    /// <returns><c>true</c> when the folder was removed or was already absent.</returns>
+    private bool TryPruneOwnedFolder(string path)
+    {
+        if (!VfsSafeDelete.PathExistsWithoutFollowing(path))
+        {
+            VfsArtworkOwnership.ForgetLedgersUnderRoot(path);
+            return true;
+        }
+
+        VfsArtworkOwnership.RemoveOwnedEntries(path, fileSystem, logger);
+        if (VfsSafeDelete.EnumerateEntriesWithoutFollowing(path).Any())
+            return false;
+
+        try
+        {
+            if (VfsSafeDelete.IsReparsePoint(path))
+                VfsSafeDelete.DeleteDirectoryTree(path);
+            else if (!VfsArtworkOwnership.TryDeleteOwnedEmptyDirectory(path, fileSystem, logger))
+                return false;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (fileSystem.DirectoryExists(path) || VfsSafeDelete.PathExistsWithoutFollowing(path))
+            return false;
+
+        VfsArtworkOwnership.ForgetLedgersUnderRoot(path);
+        return true;
     }
 
     /// <summary>Checks if a path is safe to delete by ensuring it is not a filesystem root.</summary>
@@ -561,13 +649,24 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
         {
             if (pruneStandard)
             {
-                string path = Path.Combine(root, rootFolderName, folderId.ToString());
+                string vfsRoot = Path.Combine(root, rootFolderName);
+                string path = Path.Combine(vfsRoot, folderId.ToString());
                 try
                 {
-                    if (fileSystem.DirectoryExists(path))
+                    if (!VfsSafeDelete.IsManagedVfsFolder(path, vfsRoot, folderId))
                     {
-                        fileSystem.DeleteDirectory(path, true);
-                        logger.LogInformation("VFS: Pruned empty/orphaned series folder -> {Path}", path);
+                        onError($"Refusing to prune unmanaged path {path}");
+                        logger.LogWarning("VFS: Refusing to prune unmanaged series path -> {Path}", path);
+                    }
+                    else if (fileSystem.DirectoryExists(path) || VfsSafeDelete.PathExistsWithoutFollowing(path))
+                    {
+                        if (!TryPruneOwnedFolder(path))
+                        {
+                            onError($"Preserved unowned content in {path}");
+                            logger.LogWarning("VFS: Preserving series path '{Path}' because it still contains unowned or ambiguous content", path);
+                        }
+                        else
+                            logger.LogInformation("VFS: Pruned empty/orphaned series folder -> {Path}", path);
                     }
                 }
                 catch (Exception exception)
@@ -582,13 +681,24 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
 
             foreach (var episodeId in movieEpisodeIds)
             {
-                string moviePath = Path.Combine(root, movieRoot, episodeId.ToString());
+                string movieVfsRoot = Path.Combine(root, movieRoot);
+                string moviePath = Path.Combine(movieVfsRoot, episodeId.ToString());
                 try
                 {
-                    if (fileSystem.DirectoryExists(moviePath))
+                    if (!VfsSafeDelete.IsManagedVfsFolder(moviePath, movieVfsRoot, episodeId))
                     {
-                        fileSystem.DeleteDirectory(moviePath, true);
-                        logger.LogInformation("VFS: Pruned empty/orphaned movie folder -> {Path}", moviePath);
+                        onError($"Refusing to prune unmanaged path {moviePath}");
+                        logger.LogWarning("VFS: Refusing to prune unmanaged movie path -> {Path}", moviePath);
+                    }
+                    else if (fileSystem.DirectoryExists(moviePath) || VfsSafeDelete.PathExistsWithoutFollowing(moviePath))
+                    {
+                        if (!TryPruneOwnedFolder(moviePath))
+                        {
+                            onError($"Preserved unowned content in {moviePath}");
+                            logger.LogWarning("VFS: Preserving movie path '{Path}' because it still contains unowned or ambiguous content", moviePath);
+                        }
+                        else
+                            logger.LogInformation("VFS: Pruned empty/orphaned movie folder -> {Path}", moviePath);
                     }
                 }
                 catch (Exception exception)
@@ -671,12 +781,17 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
                                 || (absoluteThemeRoot != null && fileSystem.ResolveSymbolicLink(file) is { } resolvedTarget && VfsShared.IsPathUnderDirectory(resolvedTarget, absoluteThemeRoot))
                             )
                                 continue;
-
-                            if (symlinkStat.IsDirectoryLink == true)
-                                fileSystem.DeleteDirectory(file, recursive: false);
-                            else
-                                fileSystem.DeleteFile(file);
                         }
+
+                        if (!VfsArtworkOwnership.HasVerifiedOwnership(file, fileSystem))
+                        {
+                            if (VfsArtworkOwnership.IsAmbiguousLink(file, fileSystem))
+                                logger.LogWarning("VFS: Preserving ambiguous VFS entry '{Path}' because Relay ownership could not be established", file);
+                            continue;
+                        }
+
+                        if (fileSystem.GetStat(file, followSymbolicLinks: false) is SymbolicLinkStat { IsDirectoryLink: true })
+                            fileSystem.DeleteDirectory(file, recursive: false);
                         else
                             fileSystem.DeleteFile(file);
                     }
@@ -687,7 +802,7 @@ public partial class VfsBuilder(IMetadataService metadataService, VfsAssetLinker
                 try
                 {
                     if (fileSystem.IsDirectoryEmpty(directory))
-                        fileSystem.DeleteDirectory(directory);
+                        VfsArtworkOwnership.TryDeleteOwnedEmptyDirectory(directory, fileSystem, logger);
                 }
                 catch { }
         }

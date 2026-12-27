@@ -177,6 +177,9 @@ public class ShokoRelay : BackgroundService
     /// <summary>Returns whether Shoko groups should be presented as a single Plex show with one season per series.</summary>
     public static bool UseShokoGroupStructure => Settings.Advanced.UseShokoGroupStructure;
 
+    /// <summary>Returns whether multiple Shoko series should be consolidated into one VFS/Plex show.</summary>
+    public static bool MergeSeriesForVfs => EnforceTmdbNumbering || UseShokoGroupStructure;
+
     /// <summary>Initializes the Relay hosted service.</summary>
     /// <param name="watcher">VFS filesystem event watcher.</param>
     /// <param name="configProvider">Configuration provider.</param>

@@ -96,7 +96,7 @@ internal static partial class VfsShared
             try
             {
                 if (fileSystem != null)
-                    fileSystem.CreateDirectory(linkDir);
+                    VfsArtworkOwnership.CreateOwnedDirectory(linkDir, linkDir, fileSystem);
                 else
                     Directory.CreateDirectory(linkDir);
             }
@@ -109,7 +109,7 @@ internal static partial class VfsShared
                 return false;
             }
 
-        if (!skipExistenceCheck)
+        if (!skipExistenceCheck || DestinationExists(destination, fileSystem))
         {
             try
             {
@@ -122,6 +122,14 @@ internal static partial class VfsShared
                         {
                             onLinkCreated?.Invoke(false);
                             return true;
+                        }
+
+                        if (!VfsArtworkOwnership.CanReplaceDestination(destination, effectiveSource, fileSystem))
+                        {
+                            string conflict = $"Refusing to replace unowned destination '{destination}'";
+                            logger.LogWarning("VFS: {Message}", conflict);
+                            onError?.Invoke(conflict);
+                            return false;
                         }
 
                         if (symlinkStat.IsDirectoryLink == true)
@@ -137,12 +145,30 @@ internal static partial class VfsShared
                             return true;
                         }
 
+                        if (!VfsArtworkOwnership.CanReplaceDestination(destination, effectiveSource, fileSystem))
+                        {
+                            string conflict = $"Refusing to replace unowned physical file '{destination}'";
+                            logger.LogWarning("VFS: {Message}", conflict);
+                            onError?.Invoke(conflict);
+                            return false;
+                        }
+
                         fileSystem.DeleteFile(destination);
                     }
                     else if (existingStat is DirectoryStat)
-                        fileSystem.DeleteDirectory(destination, recursive: true);
+                    {
+                        string conflict = $"Refusing to replace existing directory '{destination}'";
+                        logger.LogWarning("VFS: {Message}", conflict);
+                        onError?.Invoke(conflict);
+                        return false;
+                    }
                     else if (existingStat is not null)
-                        fileSystem.DeleteFile(destination);
+                    {
+                        string conflict = $"Refusing to replace unowned destination '{destination}'";
+                        logger.LogWarning("VFS: {Message}", conflict);
+                        onError?.Invoke(conflict);
+                        return false;
+                    }
                 }
                 else
                 {
@@ -155,14 +181,20 @@ internal static partial class VfsShared
                             return true;
                         }
 
-                        fileInfo.Delete();
+                        string conflict =
+                            fileInfo.LinkTarget != null
+                                ? $"Refusing to replace unowned destination '{destination}' because filesystem ownership could not be verified"
+                                : $"Refusing to replace unowned physical file '{destination}'";
+                        logger.LogWarning("VFS: {Message}", conflict);
+                        onError?.Invoke(conflict);
+                        return false;
                     }
                 }
             }
             catch (Exception exception)
             {
-                logger.LogWarning("VFS: Unable to remove existing link at -> {Destination}: {Message}", destination, exception.Message);
-                logger.LogDebug(exception, "VFS: Existing link removal stack trace -> {Destination}", destination);
+                logger.LogWarning("VFS: Unable to inspect existing destination at -> {Destination}: {Message}", destination, exception.Message);
+                logger.LogDebug(exception, "VFS: Existing destination inspection stack trace -> {Destination}", destination);
                 onError?.Invoke(exception.Message);
                 return false;
             }
@@ -225,6 +257,9 @@ internal static partial class VfsShared
             return false;
         }
     }
+
+    private static bool DestinationExists(string destination, IFileSystem? fileSystem) =>
+        fileSystem != null ? fileSystem.GetStat(destination, followSymbolicLinks: false) is not null : File.Exists(destination) || new FileInfo(destination).LinkTarget != null;
 
     /// <summary>Determines whether <paramref name="exception"/> indicates Windows rejected symbolic link creation due to missing <c>SeCreateSymbolicLinkPrivilege</c>.</summary>
     /// <param name="exception">The exception thrown while creating a symbolic link.</param>

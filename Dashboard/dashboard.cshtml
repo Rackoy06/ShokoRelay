@@ -763,7 +763,7 @@
             <h4>Use Shoko Sort Titles</h4>
             <small>
               Formats series and collection sort titles using Shoko's sorting rules (stripping leading articles/punctuation and grouping non A-Z starts under <code>#</code>) while preserving appended alternate
-              titles. Manually configured sort titles set on series or group in Shoko are always used regardless of this setting.
+              titles. Shoko Server 6.0.1 does not expose manually configured sort titles through the plugin API, so Relay falls back to this formatting or the display title.
             </small>
             <h4>Tag Weights</h4>
             <small>
@@ -866,6 +866,13 @@
               Any Plex collection matching these entries will never be deleted or have items automatically unassigned from it. You can enter the exact collection name or a unique keyword that covers multiple
               similar collections.
             </small>
+            <h4>Use Shoko Group Structure</h4>
+            <small>
+              Presents each multi-series Shoko group as one Plex TV show. The group's main series supplies the show identity, and every series in the top-level group becomes a season ordered by Shoko.
+              A custom Shoko group title, overview, or preferred group image is used for the Plex show when present; otherwise the main series supplies those values. Season titles, descriptions, and
+              posters stay with the original series. Nested child groups are flattened into the top-level group. TMDB can still supply episode metadata, but it does not decide group membership or season
+              order. Manual VFS overrides that conflict with a mapped group are ignored and reported as warnings. Enabling or disabling the setting requires a VFS rebuild.
+            </small>
             <h4>Defer VFS Creation</h4>
             <small>
               Delays the creation of VFS links until the configured "Plex Fixup Delay" has elapsed. This should ensure that Shoko has completely finished downloading all metadata before Plex ever sees the
@@ -875,7 +882,8 @@
             <small>
               Syncs <a href="https://support.plex.tv/articles/200220717-local-media-assets-tv-shows/" target="_blank" rel="noopener noreferrer" title="Plex Articles">Local Artwork Assets</a> from Plex to Shoko.
               This allows Shoko's WebUI to have the same art as Plex and is much faster than manually uploading art in Shoko. Plex's locally generated episode thumbnails will also be synced to Shoko if "TMDB
-              Thumbnails" is disabled.
+              Thumbnails" is disabled. By default, uploaded local artwork is stored as a non-preferred alternative when Shoko already has a preferred image of that type. Enable
+              <strong>Prefer Local Artwork On Image Sync</strong> only when you deliberately want Image Sync to replace the current preferred Shoko image.
             </small>
             <h4>Plex Data Path</h4>
             <small>

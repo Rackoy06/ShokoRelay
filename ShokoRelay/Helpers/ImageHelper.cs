@@ -102,43 +102,78 @@ public static class ImageHelper
             )
             .FirstOrDefault();
 
+    /// <summary>Gets Shoko's preferred image for the specified type, including inherited preferred images from linked entries.</summary>
+    /// <param name="entity">The Shoko metadata entity.</param>
+    /// <param name="type">The image type to retrieve.</param>
+    /// <returns>The preferred image, or <c>null</c> if none is explicitly set.</returns>
+    public static IImage? GetPreferredImageIncludingInherited(this IWithImages? entity, ImageEntityType type) => MetadataPriority.GetPreferredImage(entity, type);
+
+    /// <summary>Gets Shoko's preferred image for the specified type, falling back to the first available Shoko image when none is marked preferred.</summary>
+    /// <param name="entity">The Shoko metadata entity.</param>
+    /// <param name="type">The image type to retrieve.</param>
+    /// <returns>The preferred or first available Shoko image, or <c>null</c> if none exists.</returns>
+    public static IImage? GetShokoPreferredOrAvailableImage(this IWithImages? entity, ImageEntityType type) =>
+        MetadataPriority.GetPreferredImage(entity, type) ?? MetadataPriority.GetOtherShokoImage(entity, type) ?? entity?.GetAvailableImages(type).FirstOrDefault();
+
+    /// <summary>Gets the URL of Shoko's preferred image, falling back to the first available Shoko image when none is marked preferred.</summary>
+    /// <param name="entity">The Shoko metadata entity.</param>
+    /// <param name="type">The image type to retrieve.</param>
+    /// <param name="forceRemote">If true, forces the returned URL to point to the remote CDN.</param>
+    /// <returns>The resolved image URL, or <c>null</c> if none exists.</returns>
+    public static string? GetShokoPreferredOrAvailableImageUrl(this IWithImages? entity, ImageEntityType type, bool forceRemote = false) =>
+        entity.GetShokoPreferredOrAvailableImage(type) is { } image ? GetImageUrl(image, forceRemote) : null;
+
     /// <summary>Gets the URL of the preferred image for the entity based on the language setting.</summary>
     /// <param name="entity">The Shoko metadata entity.</param>
     /// <param name="type">The image type to retrieve.</param>
-    /// <param name="languageSetting">The prioritized language setting string.</param>
+    /// <param name="languageSetting">The prioritized language setting string used only after Shoko preferred images are absent.</param>
     /// <param name="forceRemote">If true, forces the returned URL to point to the remote CDN.</param>
     /// <returns>The URL of the preferred image, or null if none exists.</returns>
     public static string? GetPreferredImageUrl(this IWithImages entity, ImageEntityType type, string languageSetting, bool forceRemote = false) =>
-        FilterImagesByLanguage(entity.GetAvailableImages(type), languageSetting, false).FirstOrDefault() is { } image ? GetImageUrl(image, forceRemote) : null;
+        MetadataPriority.ResolveImage(entity, type, languageSetting) is { } image ? GetImageUrl(image, forceRemote) : null;
 
-    /// <summary>Filters and orders images based on a prioritized list of language codes.</summary>
+    /// <summary>Filters and orders images so an explicit Shoko preferred image stays first, then language fallbacks.</summary>
     /// <param name="images">The collection of images to filter.</param>
     /// <param name="imageLanguage">The prioritized language setting string.</param>
     /// <param name="addEveryImage">Whether to include all images or only preferred ones.</param>
+    /// <param name="preferredImage">Optional preferred image resolved through <c>GetPreferredImageForType()</c>.</param>
     /// <returns>A filtered and ordered collection of images.</returns>
-    public static IEnumerable<IImage> FilterImagesByLanguage(IEnumerable<IImage> images, string imageLanguage, bool addEveryImage)
+    public static IEnumerable<IImage> FilterImagesByLanguage(IEnumerable<IImage> images, string imageLanguage, bool addEveryImage, IImage? preferredImage = null)
     {
         var all = images.ToList();
         if (all.Count == 0)
             return all;
 
-        // Rely strictly on IImage.IsPreferred to match Shoko's image contract, where only the entity's own cross-references count as preferred
         static IImage? FindPreferred(IEnumerable<IImage> source) => source.FirstOrDefault(image => image.IsPreferred);
 
+        IImage? preferred = preferredImage ?? FindPreferred(all);
+        if (preferred != null)
+        {
+            all.RemoveAll(image => image.ID == preferred.ID);
+            if (!addEveryImage)
+                return [preferred];
+        }
+
         if (string.IsNullOrWhiteSpace(imageLanguage) || imageLanguage.Trim().Equals("SHOKO", StringComparison.OrdinalIgnoreCase))
-            return addEveryImage ? all.OrderByDescending(image => image.IsPreferred) : (FindPreferred(all) is { } preferred ? [preferred] : all.Take(1));
+        {
+            var shokoOrdered = all.OrderByDescending(MetadataPriority.IsShokoImage).ThenByDescending(image => image.IsPreferred).ToList();
+            return preferred != null ? [preferred, .. shokoOrdered] : (addEveryImage ? shokoOrdered : shokoOrdered.Take(1));
+        }
+
         var languages = imageLanguage.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var ordered = new List<IImage>();
+        if (preferred != null)
+            ordered.Add(preferred);
         var remaining = new List<IImage>(all);
 
         foreach (var language in languages)
         {
             if (language.Equals("shoko", StringComparison.OrdinalIgnoreCase))
             {
-                if (FindPreferred(remaining) is { } preferredImage)
+                foreach (var shokoImage in remaining.Where(MetadataPriority.IsShokoImage).ToList())
                 {
-                    ordered.Add(preferredImage);
-                    remaining.Remove(preferredImage);
+                    ordered.Add(shokoImage);
+                    remaining.Remove(shokoImage);
                 }
             }
             else
@@ -162,9 +197,9 @@ public static class ImageHelper
         }
 
         if (addEveryImage)
-            ordered.AddRange(remaining.OrderByDescending(image => image.IsPreferred));
+            ordered.AddRange(remaining.OrderByDescending(MetadataPriority.IsShokoImage).ThenByDescending(image => image.IsPreferred));
         else if (ordered.Count == 0 && remaining.Count > 0)
-            ordered.Add(FindPreferred(remaining) ?? remaining.First());
+            ordered.Add(remaining.First());
 
         return ordered;
     }
@@ -178,7 +213,8 @@ public static class ImageHelper
     public static ImageInfo[] GenerateImageArray(IWithImages images, string title, bool addEveryImage, string imageLanguage)
     {
         IEnumerable<ImageInfo> Project(ImageEntityType type, string kind) =>
-            FilterImagesByLanguage(images.GetAvailableImages(type), imageLanguage, addEveryImage).Select(image => CreateImageInfo(image, title, kind, forceRemote: addEveryImage));
+            FilterImagesByLanguage(images.GetAvailableImages(type), imageLanguage, addEveryImage, MetadataPriority.GetPreferredImage(images, type))
+                .Select(image => CreateImageInfo(image, title, kind, forceRemote: addEveryImage));
 
         return [.. Project(ImageEntityType.Backdrop, "background"), .. Project(ImageEntityType.Logo, "clearLogo"), .. Project(ImageEntityType.Primary, "coverPoster")];
     }

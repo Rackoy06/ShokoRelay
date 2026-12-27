@@ -14,6 +14,7 @@ namespace ShokoRelay.Vfs;
 /// <param name="metadataService">Shoko metadata service.</param>
 /// <param name="linkingService">Shoko linking service.</param>
 /// <param name="orderingService">Shoko metadata ordering service.</param>
+/// <param name="groupManager">Shoko group manager.</param>
 /// <param name="plexClient">Plex client.</param>
 /// <param name="collectionService">Plex collection service.</param>
 /// <param name="atMapping">AnimeThemes mapping service.</param>
@@ -21,6 +22,8 @@ namespace ShokoRelay.Vfs;
 /// <param name="imageSyncService">Shoko image sync service.</param>
 /// <param name="plexMetadata">Plex metadata mapper.</param>
 /// <param name="fileSystem">Shoko file system service.</param>
+/// <param name="imageManager">Shoko image manager.</param>
+/// <param name="textManager">Shoko metadata text manager.</param>
 /// <param name="logger">Logger instance.</param>
 public partial class VfsWatcher(
     IVideoService videoService,
@@ -29,6 +32,7 @@ public partial class VfsWatcher(
     IMetadataService metadataService,
     IMetadataLinkingService linkingService,
     IMetadataOrderingService orderingService,
+    IShokoGroupManager groupManager,
     PlexClient plexClient,
     CollectionService collectionService,
     AnimeThemesMapping atMapping,
@@ -36,6 +40,8 @@ public partial class VfsWatcher(
     ImageSyncService imageSyncService,
     PlexMetadata plexMetadata,
     IFileSystem fileSystem,
+    IImageManager imageManager,
+    IMetadataTextManager textManager,
     ILogger<VfsWatcher> logger
 )
 {
@@ -58,6 +64,12 @@ public partial class VfsWatcher(
 
     /// <summary>Tracks cancellation tokens for pending debounced library scans.</summary>
     private readonly ConcurrentDictionary<int, CancellationTokenSource> _pendingLibraryScans = new();
+
+    /// <summary>Tracks series IDs pending targeted metadata or artwork updates.</summary>
+    private readonly ConcurrentDictionary<int, (long FirstQueuedMs, long ReadyAtMs, MetadataUpdatePolicy.UpdateKind Kind)> _pendingMetadata = new();
+
+    /// <summary>Indicates if the targeted metadata processing loop is currently active.</summary>
+    private bool _metadataProcessing;
 
     /// <summary>Indicates if the watcher is currently subscribed and running (1 = active, 0 = stopped).</summary>
     private int _isRunning;
@@ -96,6 +108,12 @@ public partial class VfsWatcher(
         linkingService.LinksChanged += OnLinksChanged;
         orderingService.EpisodeHiddenChanged += OnEpisodeHiddenChanged;
         orderingService.PreferredOrderingChanged += OnPreferredOrderingChanged;
+        groupManager.GroupAdded += OnGroupChanged;
+        groupManager.GroupUpdated += OnGroupUpdated;
+        groupManager.GroupRemoved += OnGroupChanged;
+        groupManager.SeriesMoved += OnSeriesMoved;
+        groupManager.GroupsRecreated += OnGroupsRecreated;
+        SubscribeMetadataEvents();
 
         VfsShared.RunDetached(() =>
         {
@@ -123,6 +141,12 @@ public partial class VfsWatcher(
             linkingService.LinksChanged -= OnLinksChanged;
             orderingService.EpisodeHiddenChanged -= OnEpisodeHiddenChanged;
             orderingService.PreferredOrderingChanged -= OnPreferredOrderingChanged;
+            groupManager.GroupAdded -= OnGroupChanged;
+            groupManager.GroupUpdated -= OnGroupUpdated;
+            groupManager.GroupRemoved -= OnGroupChanged;
+            groupManager.SeriesMoved -= OnSeriesMoved;
+            groupManager.GroupsRecreated -= OnGroupsRecreated;
+            UnsubscribeMetadataEvents();
 
             StopSidecarWatcher();
 
@@ -148,6 +172,7 @@ public partial class VfsWatcher(
 
             _pendingMetadataFixups.Clear();
             _pendingLibraryScans.Clear();
+            _pendingMetadata.Clear();
         }
         catch { }
 
@@ -355,6 +380,111 @@ public partial class VfsWatcher(
             EnqueueSeries(affectedIds, invalidateMetadata: true);
         });
 
+    /// <summary>Handles Shoko group metadata updates without rebuilding media links unless membership changed.</summary>
+    /// <param name="sender">Event sender.</param>
+    /// <param name="event">Event parameters containing the changed group.</param>
+    private void OnGroupUpdated(object? sender, GroupInfoUpdatedEventArgs @event) => RunEventHandler(nameof(OnGroupUpdated), () => HandleGroupUpdated(@event));
+
+    /// <summary>Classifies a group update and either refreshes metadata or rebuilds the mapped show.</summary>
+    /// <param name="event">Event parameters containing the changed group.</param>
+    internal void HandleGroupUpdated(GroupInfoUpdatedEventArgs @event)
+    {
+        if (!UseShokoGroupStructure || @event.GroupInfo is not { } group)
+            return;
+
+        int topLevelGroupId = group.TopLevelGroupID > 0 ? group.TopLevelGroupID : group.LocalID;
+        var topLevelGroup = metadataService.GetShokoGroupByID(topLevelGroupId) ?? group;
+        var liveMemberIds = (topLevelGroup.AllSeries ?? []).Select(series => series.LocalID).OrderBy(id => id).ToArray();
+        var cachedMemberIds = GroupMappingHelper.GetCachedMembersByGroupId().TryGetValue(topLevelGroupId, out var cachedMembers) ? cachedMembers.OrderBy(id => id).ToArray() : [];
+        bool membershipChanged = !liveMemberIds.SequenceEqual(cachedMemberIds);
+        var kind = membershipChanged ? MetadataUpdatePolicy.UpdateKind.Structure : MetadataUpdatePolicy.ClassifyReason(@event.Reason);
+        if (kind == MetadataUpdatePolicy.UpdateKind.None)
+            kind = MetadataUpdatePolicy.UpdateKind.TitleOnly;
+
+        if (kind != MetadataUpdatePolicy.UpdateKind.Structure)
+        {
+            var seriesIds = liveMemberIds.SelectMany(ResolveAffectedPrimaryIds).Distinct();
+            plexMetadata.ClearCache();
+            EnqueueMetadataUpdate(seriesIds, kind);
+            return;
+        }
+
+        HandleStructuralGroupChange(group);
+    }
+
+    /// <summary>Handles Shoko group create/update/delete events, rebuilding mapped series when group-to-season mapping is enabled.</summary>
+    /// <param name="sender">Event sender.</param>
+    /// <param name="event">Event parameters containing the changed group.</param>
+    private void OnGroupChanged(object? sender, GroupInfoUpdatedEventArgs @event) => RunEventHandler(nameof(OnGroupChanged), () =>
+        {
+            if (!UseShokoGroupStructure || @event.GroupInfo is not { } group)
+                return;
+            HandleStructuralGroupChange(group);
+        });
+
+    /// <summary>Rebuilds mapped series after a structural Shoko group change.</summary>
+    /// <param name="group">The changed Shoko group.</param>
+    private void HandleStructuralGroupChange(IShokoGroup group)
+    {
+        int topLevelGroupId = group.TopLevelGroupID > 0 ? group.TopLevelGroupID : group.LocalID;
+        var topLevelGroup = metadataService.GetShokoGroupByID(topLevelGroupId) ?? group;
+        var affectedIds = (topLevelGroup.AllSeries ?? [])
+            .Select(series => series.LocalID)
+            .Concat(GroupMappingHelper.GetCachedGroupIdsByGroupId(topLevelGroupId, metadataService))
+            .Concat(GroupMappingHelper.GetCachedGroupIds(topLevelGroup.MainSeriesID, metadataService))
+            .Concat(group.MainSeriesID > 0 ? [group.MainSeriesID] : [])
+            .Distinct()
+            .ToList();
+        GroupMappingHelper.Reload();
+        plexMetadata.ClearCache();
+        if (affectedIds.Count == 0)
+            return;
+
+        logger.LogDebug("VFS: Shoko group changed ({GroupId}) -> Queueing VFS update", group.LocalID);
+        EnqueueSeries(affectedIds.Concat(affectedIds.Select(id => OverrideHelper.GetPrimary(id, metadataService))).Distinct(), invalidateMetadata: true);
+    }
+
+    /// <summary>Handles Shoko series group-move events, rebuilding both the old and new mapped shows.</summary>
+    /// <param name="sender">Event sender.</param>
+    /// <param name="event">Event parameters containing the moved series and group IDs.</param>
+    private void OnSeriesMoved(object? sender, SeriesMovedEventArgs @event) => RunEventHandler(nameof(OnSeriesMoved), () =>
+        {
+            if (!UseShokoGroupStructure || @event.SeriesInfo is not { } series)
+                return;
+
+            GroupMappingHelper.Warm(metadataService);
+            var liveGroupsById = (metadataService.GetAllShokoGroups() ?? []).ToDictionary(
+                static group => group.LocalID,
+                static group => new GroupMappingHelper.GroupLookup(group.LocalID, group.TopLevelGroupID, [.. (group.AllSeries ?? []).Select(static member => member.LocalID)])
+            );
+            var affectedIds = GroupMappingHelper.CollectSeriesMoveAffectedSeriesIds(series.LocalID, @event.OldGroupID, @event.NewGroupID, liveGroupsById, GroupMappingHelper.GetCachedMembersByGroupId());
+
+            GroupMappingHelper.Reload();
+            plexMetadata.ClearCache();
+            affectedIds.Add(OverrideHelper.GetPrimary(series.LocalID, metadataService));
+            foreach (int seriesId in affectedIds.ToList())
+                affectedIds.Add(OverrideHelper.GetPrimary(seriesId, metadataService));
+
+            logger.LogDebug("VFS: Series moved between Shoko groups ({SeriesId}: {OldGroupId} -> {NewGroupId}) -> Queueing VFS update", series.LocalID, @event.OldGroupID, @event.NewGroupID);
+            EnqueueSeries(affectedIds, invalidateMetadata: true);
+        });
+
+    /// <summary>Handles a full Shoko group recreation by invalidating caches; the next VFS build or metadata request remaps groups.</summary>
+    /// <param name="sender">Event sender.</param>
+    /// <param name="event">Event parameters.</param>
+    private void OnGroupsRecreated(object? sender, GroupsRecreatedEventArgs @event) => RunEventHandler(nameof(OnGroupsRecreated), () =>
+        {
+            if (!UseShokoGroupStructure)
+                return;
+
+            GroupMappingHelper.Reload();
+            plexMetadata.ClearCache();
+            var seriesIds = (metadataService.GetAllShokoSeries() ?? []).Select(series => series.LocalID).ToList();
+            logger.LogInformation("VFS: Shoko groups recreated -> Queueing VFS update for {Count} series", seriesIds.Count);
+            if (seriesIds.Count > 0)
+                EnqueueSeries(seriesIds, invalidateMetadata: true);
+        });
+
     /// <summary>Aggregates multiple video file events into the pending processing queue.</summary>
     /// <param name="args">The video file event arguments.</param>
     private void HandleFileEvent(VideoFileEventArgs? args)
@@ -539,6 +669,17 @@ public partial class VfsWatcher(
     #endregion
 
     #region Internal Helpers
+
+    /// <summary>Gets the series IDs currently waiting for a targeted metadata or artwork update.</summary>
+    internal IReadOnlyCollection<int> PendingMetadataSeriesIds => [.. _pendingMetadata.Keys];
+
+    /// <summary>Gets the series IDs currently waiting for a structural VFS rebuild.</summary>
+    internal IReadOnlyCollection<int> PendingRebuildSeriesIds => [.. _pending.Keys];
+
+    /// <summary>Queues a targeted metadata update. Used by the watcher and by production-path tests.</summary>
+    /// <param name="seriesIds">The affected series IDs.</param>
+    /// <param name="kind">The update kind.</param>
+    internal void QueueMetadataUpdateForTest(IEnumerable<int> seriesIds, MetadataUpdatePolicy.UpdateKind kind) => EnqueueMetadataUpdate(seriesIds, kind);
 
     /// <summary>Queues primary series IDs for incremental VFS processing, optionally invalidating cached Plex metadata contexts.</summary>
     /// <param name="primaryIds">The primary Shoko series IDs to enqueue.</param>

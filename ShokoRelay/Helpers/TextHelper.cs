@@ -272,7 +272,7 @@ public static partial class TextHelper
     /// <returns>The matched title value, or <c>null</c> if no match was found.</returns>
     private static string? TryMatchTitleByLanguage(IWithTitles item, string language, ref List<ITitle>? titles, ref TitleSelection? baseSelection)
     {
-        titles ??= [.. item.Titles.Where(static title => title.Type is not (TitleType.Short or TitleType.Sort))];
+        titles ??= [.. item.Titles.Where(static title => title.Type is not TitleType.Short)];
 
         if (TextManager != null && language.TryGetTitleLanguage(out var targetLanguage))
         {
@@ -450,16 +450,19 @@ public static partial class TextHelper
     /// <returns>The formatted sort title, or <c>null</c> when no override title is set.</returns>
     public static string? FormatNfoSortTitle(string? nfoTitle) => !string.IsNullOrWhiteSpace(nfoTitle) ? (Settings.UseShokoSortTitles ? FormatShokoSortTitle(nfoTitle) : nfoTitle) : null;
 
-    /// <summary>Returns an explicitly stored (non-synthesized) Shoko sort title for <paramref name="item"/> when present.</summary>
+    /// <summary>Returns an explicitly stored Shoko sort title for <paramref name="item"/> when the server exposes one.</summary>
     /// <param name="item">The metadata entry to inspect.</param>
-    /// <returns>The trimmed manual sort title, or <c>null</c> if none is configured.</returns>
+    /// <returns>The trimmed manual sort title, or <c>null</c> if none is available.</returns>
+    /// <remarks>
+    /// Shoko Server 6.0.1 does not expose <c>TitleType.Sort</c>, <c>IWithTitles.SortTitle</c>, or <c>IMetadataTextManager.GetSortTitle</c>.
+    /// Callers therefore fall back to <see cref="RelayConfig.UseShokoSortTitles"/> formatting or the display title. This is an API limitation, not a Groups-only change.
+    /// </remarks>
     public static string? GetManualSortTitle(IWithTitles? item)
     {
         if (item == null)
             return null;
 
-        var sortTitle = TextManager != null ? TextManager.GetSortTitle(item) : item.SortTitle;
-        return !sortTitle.IsSynthesized && !string.IsNullOrWhiteSpace(sortTitle.Value) ? sortTitle.Value.Trim() : null;
+        return null;
     }
 
     /// <summary>Appends an optional alternate title for Plex searchability when distinct from both the display title and resolved base sort title.</summary>
@@ -595,6 +598,11 @@ public static partial class TextHelper
         return groupText ?? ((resolvedPrimary ?? primarySeries ?? ResolvePrimarySeries(group)) is { } fallbackSeries ? getFallback(fallbackSeries) : null);
     }
 
+    /// <summary>Returns the sanitized preferred Shoko overview for an item, or an empty string when Shoko has no usable description.</summary>
+    /// <param name="item">Object that exposes a preferred overview.</param>
+    /// <returns>The sanitized preferred overview, or an empty string.</returns>
+    public static string GetPreferredShokoDescription(IWithOverviews? item) => SummarySanitizer(item?.PreferredOverview?.Value, Settings.SummaryMode);
+
     /// <summary>Resolves and sanitizes an item's description across optional fallback entities using Shoko's configured language priority and the active summary mode.</summary>
     /// <param name="item">Primary object that exposes an Overviews collection.</param>
     /// <param name="fallbacks">Optional fallback entities (such as parent series or linked TMDB entries) evaluated per language before defaulting to preferred overviews.</param>
@@ -619,6 +627,9 @@ public static partial class TextHelper
             return "";
         }
 
+        if (candidates[0] is { } primary && SummarySanitizer(primary.PreferredOverview?.Value, Settings.SummaryMode) is { Length: > 0 } preferredOverview)
+            return preferredOverview;
+
         string languageSetting = Settings.DescriptionLanguage;
         if (string.IsNullOrWhiteSpace(languageSetting))
             return FirstSanitizedPreferred();
@@ -642,16 +653,57 @@ public static partial class TextHelper
         return FirstSanitizedPreferred();
     }
 
+    /// <summary>Resolves show-level titles for a mapped Shoko group, using a custom group title when one is set.</summary>
+    /// <param name="series">The mapped primary series that owns the Plex show identity.</param>
+    /// <param name="group">The mapped top-level Shoko group.</param>
+    /// <returns>A tuple of (DisplayTitle, SortTitle, OriginalTitle).</returns>
+    public static (string DisplayTitle, string SortTitle, string? OriginalTitle) ResolveMappedShowTitles(ISeries series, IShokoGroup? group)
+    {
+        var seriesTitles = ResolveFullSeriesTitles(series, useShokoPreferredTitle: true);
+        return ResolveMappedShowTitlesFromValues(group?.HasCustomTitle == true, group?.PreferredTitle?.Value, group?.DefaultTitle?.Value, seriesTitles);
+    }
+
+    /// <summary>Applies mapped-group title precedence without consulting collection language settings.</summary>
+    /// <param name="hasCustomTitle">Whether the Shoko group has an explicit custom title.</param>
+    /// <param name="groupPreferredTitle">The group's preferred title, if any.</param>
+    /// <param name="groupDefaultTitle">The group's default title, if any.</param>
+    /// <param name="seriesTitles">The MainSeries fallback titles.</param>
+    /// <returns>A tuple of (DisplayTitle, SortTitle, OriginalTitle).</returns>
+    public static (string DisplayTitle, string SortTitle, string? OriginalTitle) ResolveMappedShowTitlesFromValues(
+        bool hasCustomTitle,
+        string? groupPreferredTitle,
+        string? groupDefaultTitle,
+        (string DisplayTitle, string SortTitle, string? OriginalTitle) seriesTitles
+    )
+    {
+        if (!hasCustomTitle)
+            return seriesTitles;
+
+        string? groupTitle = !string.IsNullOrWhiteSpace(groupPreferredTitle) ? groupPreferredTitle : groupDefaultTitle;
+        if (string.IsNullOrWhiteSpace(groupTitle))
+            return seriesTitles;
+
+        string display = (Settings.MoveCommonSeriesTitlePrefixes && !string.IsNullOrWhiteSpace(groupTitle)) ? SeriesPrefixRegex().Replace(groupTitle, "$2 — $1") : groupTitle;
+        string baseSort = Settings.UseShokoSortTitles ? FormatShokoSortTitle(display) : display;
+        return (display, AppendAltSortTitle(baseSort, display, seriesTitles.OriginalTitle), seriesTitles.OriginalTitle);
+    }
+
     /// <summary>Determine display, sortable, and original titles for a series based on preferences, manual Shoko sort titles, and prefix reordering settings.</summary>
     /// <param name="series">The Shoko series metadata.</param>
     /// <param name="tmdbMovie">Optional linked TMDB movie metadata used as a per-language fallback when the series lacks a requested language title.</param>
+    /// <param name="useShokoPreferredTitle">When <c>true</c>, use Shoko's preferred title and ignore language and TMDB title selection.</param>
     /// <returns>A tuple of (DisplayTitle, SortTitle, OriginalTitle).</returns>
-    public static (string DisplayTitle, string SortTitle, string? OriginalTitle) ResolveFullSeriesTitles(ISeries series, IMovie? tmdbMovie = null)
+    public static (string DisplayTitle, string SortTitle, string? OriginalTitle) ResolveFullSeriesTitles(ISeries series, IMovie? tmdbMovie = null, bool useShokoPreferredTitle = false)
     {
         IMovie? GetLinkedMovieFallback() => tmdbMovie ?? (series as IShokoSeries)?.GetLinkedMovies(MetadataSource.TMDB).FirstOrDefault();
 
-        // Get Title according to the language preference
-        string raw = GetTitleByLanguage(series, Settings.SeriesTitleLanguage, GetLinkedMovieFallback);
+        // Preferred Shoko titles always win; language and TMDB values are fallbacks only
+        string raw =
+            series.PreferredTitle?.Value is { Length: > 0 } preferredTitle ? preferredTitle
+            : useShokoPreferredTitle ? series.DefaultTitle?.Value ?? ""
+            : GetTitleByLanguage(series, Settings.SeriesTitleLanguage, GetLinkedMovieFallback);
+        if (string.IsNullOrWhiteSpace(raw))
+            raw = GetTitleByLanguage(series, Settings.SeriesTitleLanguage, GetLinkedMovieFallback);
 
         // Move common title prefixes to the end of the title (e.g. OVA, Eiga)
         string display = (Settings.MoveCommonSeriesTitlePrefixes && !string.IsNullOrWhiteSpace(raw)) ? SeriesPrefixRegex().Replace(raw, "$2 — $1") : raw;
@@ -680,9 +732,20 @@ public static partial class TextHelper
     /// <returns>The resolved episode title string.</returns>
     public static string ResolveEpisodeTitle(IEpisode episode, string displaySeriesTitle, IEpisode? tmdbEpisode = null, IMetadataService? metadataService = null)
     {
-        string raw = GetTitleByLanguage(episode, Settings.EpisodeTitleLanguage);
+        string? preferredValue = episode.PreferredTitle?.Value;
+        bool isDefaultEnumeration = !string.IsNullOrWhiteSpace(preferredValue) && DefaultTitleRegex().IsMatch(preferredValue);
+        bool explicitPreferred = MetadataPriority.IsExplicitPreferredEpisodeTitle(
+            preferredValue,
+            episode.PreferredTitle?.Source == MetadataSource.User,
+            episode.PreferredTitle?.Preference ?? default,
+            isDefaultEnumeration
+        );
+        string raw = explicitPreferred && MetadataPriority.HasUsableText(preferredValue) ? preferredValue! : GetTitleByLanguage(episode, Settings.EpisodeTitleLanguage);
         var resolvedTmdbEpisode = tmdbEpisode ?? (episode as IShokoEpisode)?.GetLinkedEpisodes(MetadataSource.TMDB)?.FirstOrDefault();
         string? tmdbTitle = resolvedTmdbEpisode != null ? GetTitleByLanguage(resolvedTmdbEpisode, Settings.EpisodeTitleLanguage) : null;
+
+        if (explicitPreferred)
+            return raw;
 
         // Replace ambiguous single entry titles (like "OVA") with the series title
         if (episode.EpisodeNumber == 1 && s_ambiguousTitles.Contains(raw))

@@ -3,6 +3,7 @@ bin/
 obj/
 publish/
 publish-linux/
+publish-preview/
 
 # VS Code
 *.code-workspace

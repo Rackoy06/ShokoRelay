@@ -585,42 +585,24 @@ public partial class CollectionService
         IReadOnlySet<string>? groupTitleKeys = null
     )
     {
-        var posterPath = PlexHelper.FindCollectionImagePath(
-            series,
-            collectionName,
-            collectionId,
-            suffixes,
-            metadataService,
-            globalRoots,
-            fileSystem,
-            seriesRootsCache,
-            directoryFilesCache,
-            alternateName,
-            groupTitleKeys
-        );
-        if (!string.IsNullOrWhiteSpace(posterPath))
-            return posterPath;
-
-        if (series == null || !imageType.HasValue || (!allowGroupPreferred && !allowPrimarySeriesFallback))
-            return null;
-
-        var group = metadataService.GetShokoGroupByID(series.TopLevelGroupID);
-        if (allowGroupPreferred && group.GetPreferredOwnImage(imageType.Value) is { LocalPath: { Length: > 0 } groupImagePath })
-            return groupImagePath;
-
-        if (allowPrimarySeriesFallback)
+        if (series != null && imageType.HasValue && (allowGroupPreferred || allowPrimarySeriesFallback))
         {
-            var primarySeries = TextHelper.ResolvePrimarySeries(group) ?? series;
+            var group = metadataService.GetShokoGroupByID(series.TopLevelGroupID);
+            if (allowGroupPreferred && MetadataPriority.ResolveGroupShokoImage(group, imageType.Value) is { LocalPath: { Length: > 0 } groupImagePath })
+                return groupImagePath;
 
-            var image = ImageHelper.FilterImagesByLanguage(primarySeries.GetAvailableImages(imageType.Value), Settings.TmdbImageLanguage, false).FirstOrDefault()
-                ?? ImageHelper
-                    .FilterImagesByLanguage(primarySeries.GetLinkedMovies(MetadataSource.TMDB).FirstOrDefault()?.GetAvailableImages(imageType.Value) ?? [], Settings.TmdbImageLanguage, false)
-                    .FirstOrDefault();
+            if (allowPrimarySeriesFallback)
+            {
+                var primarySeries = TextHelper.ResolvePrimarySeries(group) ?? series;
+                var image = MetadataPriority.ResolveImage(primarySeries, imageType.Value, Settings.TmdbImageLanguage)
+                    ?? MetadataPriority.ResolveImage(primarySeries.GetLinkedMovies(MetadataSource.TMDB).FirstOrDefault(), imageType.Value, Settings.TmdbImageLanguage);
 
-            if (image != null && !string.IsNullOrWhiteSpace(image.LocalPath))
-                return image.LocalPath;
+                if (image != null && !string.IsNullOrWhiteSpace(image.LocalPath))
+                    return image.LocalPath;
+            }
         }
-        return null;
+
+        return PlexHelper.FindCollectionImagePath(series, collectionName, collectionId, suffixes, metadataService, globalRoots, fileSystem, seriesRootsCache, directoryFilesCache, alternateName, groupTitleKeys);
     }
 
     /// <summary>Uploads a local collection artwork or theme audio file to Plex unless an identical cached upload already exists on the collection.</summary>

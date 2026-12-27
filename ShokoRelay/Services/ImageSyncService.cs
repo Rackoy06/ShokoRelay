@@ -86,6 +86,32 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
     /// <summary>Serializes Shoko image manager write operations across parallel thumbnail and asset tasks.</summary>
     private readonly SemaphoreSlim _imageWriteLock = new(1, 1);
 
+    /// <summary>Counts in-flight Image Sync writes so metadata event handling can ignore Relay's own image changes.</summary>
+    private int _writeDepth;
+
+    /// <summary>Grace window for delayed Shoko events that belong to a just-completed Relay image write.</summary>
+    private const int WriteEventGraceMilliseconds = 3000;
+
+    /// <summary>Cross-references written by Relay, keyed by cross-reference ID, with the preferred state Relay set and the expiry of the grace window.</summary>
+    private readonly ConcurrentDictionary<int, (long ExpiresAtMs, bool Preferred)> _recentWrites = new();
+
+    /// <summary>Gets whether Image Sync is currently writing images to Shoko.</summary>
+    public bool IsWriteInProgress => Volatile.Read(ref _writeDepth) > 0;
+
+    /// <summary>Returns whether an image event can be positively identified as a Relay write that is in progress or inside its grace window.</summary>
+    /// <param name="xref">The changed image cross-reference.</param>
+    /// <returns><c>true</c> when the event should be ignored to prevent a refresh loop.</returns>
+    public bool ShouldSuppressImageEvent(IImageCrossReference? xref)
+    {
+        if (xref == null)
+            return false;
+
+        PruneExpiredWrites();
+        bool recorded = _recentWrites.TryGetValue(xref.ID, out var write) && (IsWriteInProgress || Environment.TickCount64 <= write.ExpiresAtMs);
+        bool preferredMatches = recorded && write.Preferred == xref.IsPreferred;
+        return MetadataUpdatePolicy.ShouldIgnoreRelayImageWrite(xref.Source, ServiceRegistration.RelaySource, ServiceRegistration.RelayPlexSource, imageSyncWriteInProgress: false, recorded, preferredMatches);
+    }
+
     /// <summary>Cached MD5 hashes keyed by resolved physical file path with size and last-write ticks.</summary>
     private ConcurrentDictionary<string, (long Size, long LastWriteTimeTicks, string Md5)>? _md5Cache;
 
@@ -237,6 +263,87 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
 
     #region Core Processing Logic
 
+    /// <summary>Removes a leftover Relay series Primary image when it is only a misplaced mapped season poster.</summary>
+    /// <param name="memberSeries">The mapped member series.</param>
+    /// <param name="seasonPosterPath">The local SeasonNN file used for the mapped season.</param>
+    /// <param name="candidateFiles">Local artwork files from the combined show folder.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    private async Task DetachMisplacedMappedSeasonPosterAsync(IShokoSeries memberSeries, string seasonPosterPath, IReadOnlyList<string> candidateFiles, CancellationToken cancellationToken)
+    {
+        var relayPrimary = memberSeries
+            .GetImageCrossReferences(
+                new ImageCrossReferenceFilteringOptions
+                {
+                    ImageType = ImageEntityType.Primary,
+                    XrefSource = ServiceRegistration.RelaySource,
+                    LinkedEntityImages = false,
+                }
+            )
+            .FirstOrDefault();
+        if (relayPrimary == null)
+            return;
+
+        string? seasonHash = TryComputeFileMd5(seasonPosterPath);
+        string? seriesPosterHash = null;
+        try
+        {
+            string resolvedSeasonPoster = fileSystem.ResolveSymbolicLink(seasonPosterPath) ?? seasonPosterPath;
+            string? sourceDir = Path.GetDirectoryName(resolvedSeasonPoster);
+            if (!string.IsNullOrEmpty(sourceDir))
+                seriesPosterHash = fileSystem
+                    .GetFilePaths(sourceDir, s_artworkListingOptions)
+                    .Where(file =>
+                    {
+                        string name = Path.GetFileNameWithoutExtension(file);
+                        return name.Equals("poster", StringComparison.OrdinalIgnoreCase) || name.Equals("folder", StringComparison.OrdinalIgnoreCase) || name.Equals("show", StringComparison.OrdinalIgnoreCase);
+                    })
+                    .Select(TryComputeFileMd5)
+                    .FirstOrDefault(hash => hash != null);
+        }
+        catch
+        {
+            seriesPosterHash = candidateFiles
+                .Where(file => Path.GetFileNameWithoutExtension(file).Equals("poster", StringComparison.OrdinalIgnoreCase))
+                .Select(TryComputeFileMd5)
+                .FirstOrDefault(hash => hash != null);
+        }
+        string? relayHash = relayPrimary.GetImage()?.ResourceID;
+        bool matchesSeason = !string.IsNullOrEmpty(seasonHash) && string.Equals(relayHash, seasonHash, StringComparison.OrdinalIgnoreCase);
+        bool matchesSeriesPoster = !string.IsNullOrEmpty(seriesPosterHash) && string.Equals(relayHash, seriesPosterHash, StringComparison.OrdinalIgnoreCase);
+        if (!ImageSyncPolicy.ShouldDetachMisplacedSeasonPoster(true, true, matchesSeason, matchesSeriesPoster))
+            return;
+
+        logger.LogInformation("ImageSyncService: Detaching misplaced mapped season poster from series Primary for -> {Series} [{SeriesId}]", memberSeries.GetDisplayTitle(), memberSeries.LocalID);
+        await PurgeEntityImagesAsync(
+                memberSeries,
+                ImageEntityType.Primary,
+                xref => xref.Source == ServiceRegistration.RelaySource && xref.ID == relayPrimary.ID,
+                ServiceRegistration.RelaySource,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Computes an MD5 hash for a local artwork file, returning <c>null</c> when the file cannot be read.</summary>
+    /// <param name="path">The local file path.</param>
+    /// <returns>The hex MD5 hash, or <c>null</c>.</returns>
+    private string? TryComputeFileMd5(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        try
+        {
+            string resolved = fileSystem.ResolveSymbolicLink(path) ?? path;
+            using var stream = VfsShared.OpenReadShared(resolved, fileSystem);
+            return Convert.ToHexString(MD5.HashData(stream));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>Universal method for caching, purging, and uploading local image assets.</summary>
     /// <param name="foundFile">The candidate local file path, or <c>null</c> if none was found.</param>
     /// <param name="entity">The Shoko metadata entity receiving the image.</param>
@@ -248,7 +355,7 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
     /// <param name="errorsBag">Thread-safe collection for recording upload errors.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A tuple indicating whether the file exists, was uploaded, was skipped, or errored.</returns>
-    private async Task<(bool FileExists, bool Uploaded, bool Skipped, bool Error, int Purged)> ProcessLocalAssetAsync(
+    internal async Task<(bool FileExists, bool Uploaded, bool Skipped, bool Error, int Purged)> ProcessLocalAssetAsync(
         string? foundFile,
         IWithImages entity,
         ImageEntityType imageType,
@@ -296,10 +403,12 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
         if (!exists)
         {
             int purgedCount = 0;
-            if (existingXrefs.Count > 0)
+            var preferred = MetadataPriority.GetPreferredImage(entity, imageType);
+            var staleRelayXrefs = existingXrefs.Where(xref => preferred == null || xref.GetImage()?.ID != preferred.ID).ToList();
+            if (staleRelayXrefs.Count > 0)
             {
-                logger.LogDebug("ImageSyncService: Local {Label} for -> {Entity} no longer present on disk ... Purging from Shoko", label, entityName);
-                purgedCount = await PurgeEntityImagesAsync(entity, imageType, ServiceRegistration.RelaySource, cancellationToken).ConfigureAwait(false);
+                logger.LogDebug("ImageSyncService: Local {Label} for -> {Entity} no longer present on disk ... Purging non-preferred Relay images from Shoko", label, entityName);
+                purgedCount = await PurgeCrossReferencesAsync(staleRelayXrefs, cancellationToken).ConfigureAwait(false);
             }
             return (false, false, false, false, purgedCount);
         }
@@ -319,9 +428,28 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
             }
         }
 
+        bool hasExistingPreferred = MetadataPriority.GetPreferredImage(entity, imageType) != null;
+        bool preferUpload = ImageSyncPolicy.ShouldPreferUploadedImage(hasExistingPreferred, Settings.Advanced.ImageSyncPreferLocalArtwork);
         var matchingXref = existingXrefs.FirstOrDefault(xref => string.Equals(xref.GetImage()?.ResourceID, md5, StringComparison.OrdinalIgnoreCase));
         if (matchingXref != null)
-            return (true, false, true, false, 0); // Skipped: We already own this exact image for this entity. Shoko handles the IsPreferred exclusivity natively.
+        {
+            if (preferUpload && !matchingXref.IsPreferred)
+            {
+                BeginWrite();
+                try
+                {
+                    imageManager.SetPreferredImageForEntity(matchingXref);
+                    RecordWrite(matchingXref, preferred: true);
+                }
+                finally
+                {
+                    EndWrite();
+                }
+                return (true, true, false, false, 0);
+            }
+
+            return (true, false, true, false, 0);
+        }
 
         logger.LogDebug("ImageSyncService: Local {Label} changed or new for -> {Entity} ... Uploading", label, entityName);
 
@@ -329,23 +457,31 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
         try
         {
             await _imageWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            BeginWrite();
             try
             {
-                replacedPurged = await PurgeEntityImagesUnlockedAsync(entity, imageType, xref => xref.Source == ServiceRegistration.RelaySource).ConfigureAwait(false);
-
-                // Upload a local file from disk to Shoko and establish explicit ownership using the RelaySource cross-reference
                 using var stream = VfsShared.OpenReadShared(foundFile!, fileSystem);
-                UploadAndPreferImage(stream, entity, imageType, ServiceRegistration.RelaySource);
+                var uploadedXref = UploadImage(stream, entity, imageType, ServiceRegistration.RelaySource, prefer: false);
+                if (preferUpload)
+                {
+                    imageManager.SetPreferredImageForEntity(uploadedXref);
+                    RecordWrite(uploadedXref, preferred: true);
+                }
+
+                var staleRelayXrefs = existingXrefs.Where(xref => xref.ID != uploadedXref.ID && (!xref.IsPreferred || preferUpload)).ToList();
+                if (staleRelayXrefs.Count > 0)
+                    replacedPurged = await PurgeCrossReferencesUnlockedAsync(staleRelayXrefs).ConfigureAwait(false);
             }
             finally
             {
+                EndWrite();
                 _imageWriteLock.Release();
             }
 
             if (uploadDetail != null)
             {
                 uploadedBag.Add(uploadDetail);
-                logger.LogDebug("ImageSyncService: Successfully uploaded and preferred {Label} for -> {Entity}", label, entityName);
+                logger.LogDebug("ImageSyncService: Successfully uploaded {Label} for -> {Entity} ({Preference})", label, entityName, preferUpload ? "preferred" : "non-preferred alternative");
             }
             return (true, true, false, false, replacedPurged);
         }
@@ -392,7 +528,25 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
             .ToList();
 
         if (existingXrefs.Count > 0)
-            return (true, false, true, false); // Skipped: We already own a downloaded Plex thumbnail for this episode.
+        {
+            bool preferExisting = ImageSyncPolicy.ShouldPreferUploadedImage(MetadataPriority.GetPreferredImage(episode, ImageEntityType.Backdrop) != null, Settings.Advanced.ImageSyncPreferLocalArtwork);
+            if (preferExisting && existingXrefs[0] is { IsPreferred: false } existingThumb)
+            {
+                BeginWrite();
+                try
+                {
+                    imageManager.SetPreferredImageForEntity(existingThumb);
+                    RecordWrite(existingThumb, preferred: true);
+                }
+                finally
+                {
+                    EndWrite();
+                }
+                return (true, true, false, false);
+            }
+
+            return (true, false, true, false);
+        }
 
         logger.LogTrace("ImageSyncService: Fetching Plex thumbnail for episode -> {LogName}", episodeLogName);
         try
@@ -410,19 +564,22 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
             var bytes = await response.Content.ReadAsByteArrayAsync(requestCts.Token).ConfigureAwait(false);
 
             // Stream through imageManager.UploadImage to guarantee cross-reference creation for both new and existing images
+            bool preferThumb = ImageSyncPolicy.ShouldPreferUploadedImage(MetadataPriority.GetPreferredImage(episode, ImageEntityType.Backdrop) != null, Settings.Advanced.ImageSyncPreferLocalArtwork);
             await _imageWriteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            BeginWrite();
             try
             {
                 using var stream = new MemoryStream(bytes);
-                UploadAndPreferImage(stream, episode, ImageEntityType.Backdrop, ServiceRegistration.RelayPlexSource);
+                UploadImage(stream, episode, ImageEntityType.Backdrop, ServiceRegistration.RelayPlexSource, preferThumb);
             }
             finally
             {
+                EndWrite();
                 _imageWriteLock.Release();
             }
 
             uploadedBag.Add($"[Plex Thumb] {episodeLogName}");
-            logger.LogDebug("ImageSyncService: Successfully uploaded and preferred thumbnail for episode -> {LogName}", episodeLogName);
+            logger.LogDebug("ImageSyncService: Successfully uploaded thumbnail for episode -> {LogName} ({Preference})", episodeLogName, preferThumb ? "preferred" : "non-preferred alternative");
             return (true, true, false, false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -543,12 +700,13 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
         return purgedCount;
     }
 
-    /// <summary>Uploads an image stream to Shoko under the specified source, links it to the entity, and marks it as preferred.</summary>
+    /// <summary>Uploads an image stream to Shoko under the specified source and optionally marks it as preferred.</summary>
     /// <param name="stream">Readable image content stream.</param>
     /// <param name="entity">Target Shoko entity.</param>
     /// <param name="imageType">Target image entity type.</param>
     /// <param name="source">Owning metadata source.</param>
-    private void UploadAndPreferImage(Stream stream, IWithImages entity, ImageEntityType imageType, MetadataSource source)
+    /// <param name="prefer">When <c>true</c>, mark the uploaded image as preferred.</param>
+    private IImageCrossReference UploadImage(Stream stream, IWithImages entity, ImageEntityType imageType, MetadataSource source, bool prefer)
     {
         var uploadedImage = imageManager.UploadImage(stream, null, source);
         var addedXref = imageManager.AddImageCrossReference(
@@ -558,11 +716,34 @@ public partial class ImageSyncService(PlexClient plexClient, IMetadataService me
             {
                 ImageType = imageType,
                 Source = source,
-                IsPreferred = true,
+                IsPreferred = prefer,
                 IsDesired = true,
             }
         );
-        imageManager.SetPreferredImageForEntity(addedXref);
+        if (prefer)
+            imageManager.SetPreferredImageForEntity(addedXref);
+        RecordWrite(addedXref, prefer || addedXref.IsPreferred);
+        return addedXref;
+    }
+
+    /// <summary>Marks the start of a Relay image write so metadata events can ignore the resulting Shoko notifications.</summary>
+    private void BeginWrite() => Interlocked.Increment(ref _writeDepth);
+
+    /// <summary>Marks the end of a Relay image write.</summary>
+    private void EndWrite() => Interlocked.Decrement(ref _writeDepth);
+
+    /// <summary>Records a Relay image write so delayed Shoko events for that cross-reference can be correlated.</summary>
+    /// <param name="xref">The cross-reference Relay just wrote.</param>
+    /// <param name="preferred">The preferred state Relay set.</param>
+    private void RecordWrite(IImageCrossReference xref, bool preferred) => _recentWrites[xref.ID] = (Environment.TickCount64 + WriteEventGraceMilliseconds, preferred);
+
+    /// <summary>Drops expired write-correlation records.</summary>
+    private void PruneExpiredWrites()
+    {
+        long now = Environment.TickCount64;
+        foreach (var (id, write) in _recentWrites)
+            if (now > write.ExpiresAtMs)
+                _recentWrites.TryRemove(id, out _);
     }
 
     /// <summary>Loads the persisted image MD5 stat cache from disk once per service lifetime.</summary>
