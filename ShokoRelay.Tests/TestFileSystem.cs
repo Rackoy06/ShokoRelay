@@ -6,17 +6,17 @@ namespace ShokoRelay.Tests;
 
 internal sealed class TestFileSystem : IFileSystem
 {
-    public bool DirectoryExists(string path) => Directory.Exists(path);
+    public bool DirectoryExists(string? path) => !string.IsNullOrEmpty(path) && Directory.Exists(path);
 
-    public bool FileExists(string path) => File.Exists(path) || new FileInfo(path).LinkTarget != null;
+    public bool FileExists(string? path) => !string.IsNullOrEmpty(path) && (File.Exists(path) || new FileInfo(path).LinkTarget != null);
 
     public bool IsDirectoryEmpty(string path) => !Directory.EnumerateFileSystemEntries(path).Any();
 
     public long GetFileSize(string path) => new FileInfo(path).Length;
 
-    public FileStat? GetFileStat(string path, bool followSymbolicLinks = true)
+    public FileStat? GetFileStat(string? path, bool followSymbolicLinks = true)
     {
-        if (!FileExists(path))
+        if (string.IsNullOrEmpty(path) || !FileExists(path))
             return null;
 
         string resolved = followSymbolicLinks ? ResolveExisting(path) : path;
@@ -26,8 +26,8 @@ internal sealed class TestFileSystem : IFileSystem
             : null;
     }
 
-    public DirectoryStat? GetDirectoryStat(string path, bool followSymbolicLinks = true) =>
-        Directory.Exists(path)
+    public DirectoryStat? GetDirectoryStat(string? path, bool followSymbolicLinks = true) =>
+        !string.IsNullOrEmpty(path) && Directory.Exists(path)
             ? new DirectoryStat
             {
                 Path = path,
@@ -38,8 +38,11 @@ internal sealed class TestFileSystem : IFileSystem
             }
             : null;
 
-    public FileSystemStat? GetStat(string path, bool followSymbolicLinks = true)
+    public FileSystemStat? GetStat(string? path, bool followSymbolicLinks = true)
     {
+        if (string.IsNullOrEmpty(path))
+            return null;
+
         var info = new FileInfo(path);
         if (info.LinkTarget != null || (info.Exists && info.Attributes.HasFlag(FileAttributes.ReparsePoint) && !Directory.Exists(path)))
         {
@@ -107,8 +110,11 @@ internal sealed class TestFileSystem : IFileSystem
 
     public void CreateSymbolicLink(string target, string destination, bool? isDirectory = null) => File.CreateSymbolicLink(destination, target);
 
-    public string? ResolveSymbolicLink(string path, bool returnFinalTarget = true)
+    public string? ResolveSymbolicLink(string? path, bool returnFinalTarget = true)
     {
+        if (string.IsNullOrEmpty(path))
+            return null;
+
         var info = new FileInfo(path);
         return info.LinkTarget == null ? path : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path) ?? "", info.LinkTarget));
     }
@@ -129,15 +135,31 @@ internal sealed class TestFileSystem : IFileSystem
 
     public void MoveDirectory(string source, string destination, bool overwrite) => Directory.Move(source, destination);
 
-    public FileInfo GetFileInfo(string path) => new(path);
+    public FileInfo? GetFileInfo(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return null;
 
-    public DirectoryInfo GetDirectoryInfo(string path) => new(path);
+        var info = new FileInfo(path);
+        return info.Exists || info.LinkTarget != null ? info : null;
+    }
 
-    public FileSystemInfo GetFileSystemInfo(string path) => new FileInfo(path);
+    public DirectoryInfo? GetDirectoryInfo(string? path) => !string.IsNullOrEmpty(path) && Directory.Exists(path) ? new DirectoryInfo(path) : null;
 
-    public VolumeMount? GetVolumeMount(string path) => null;
+    public FileSystemInfo? GetFileSystemInfo(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return null;
+        if (Directory.Exists(path))
+            return new DirectoryInfo(path);
 
-    public VolumeStat? GetVolumeStat(string path) => null;
+        var info = new FileInfo(path);
+        return info.Exists || info.LinkTarget != null ? info : null;
+    }
+
+    public VolumeMount? GetVolumeMount(string? path) => null;
+
+    public VolumeStat? GetVolumeStat(string? path) => null;
 
     public IReadOnlyList<VolumeMount> GetVolumeMounts(bool includeHidden = false, bool includeNetwork = false) => [];
 
