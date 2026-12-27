@@ -423,12 +423,9 @@ jobs:
             exit 1
           fi
 
-          RELEASE_DATA=$(gh release view "$TAG" --repo "$REPOSITORY" --json publishedAt,isPrerelease,body)
-          RELEASED_AT=$(echo "$RELEASE_DATA" | jq -r .publishedAt)
-          RELEASE_NOTES=$(echo "$RELEASE_DATA" | jq -r .body)
-          if [ "$RELEASE_NOTES" = "null" ]; then
-            RELEASE_NOTES=""
-          fi
+          RELEASE_JSON="${RUNNER_TEMP}/release-view.json"
+          gh release view "$TAG" --repo "$REPOSITORY" --json publishedAt,isPrerelease,body > "$RELEASE_JSON"
+          RELEASED_AT=$(jq -r '.publishedAt // empty' "$RELEASE_JSON")
 
           MANIFEST_VERSION="$VERSION_BASE"
           if [[ "$CHANNEL" == "Dev" ]]; then
@@ -483,18 +480,23 @@ jobs:
           done
 
           RELEASE_ENTRY=$(jq -n \
+            --slurpfile release "$RELEASE_JSON" \
             --arg version "$MANIFEST_VERSION" \
             --arg tag "$TAG" \
             --arg source_revision "$SOURCE_REVISION" \
             --arg released_at "$RELEASED_AT" \
             --arg channel "$CHANNEL" \
-            --arg release_notes "$RELEASE_NOTES" \
             --argjson archives "$ARCHIVES_JSON" \
-            '{version: $version, tag: $tag, source_revision: $source_revision, released_at: $released_at, channel: $channel, release_notes: $release_notes, archives: $archives}')
+            '{version: $version, tag: $tag, source_revision: $source_revision, released_at: $released_at, channel: $channel, release_notes: ($release[0].body // ""), archives: $archives}')
 
           jq --argjson release "$RELEASE_ENTRY" '
             .releases |= [ $release ] + (. | map(select(.version != $release.version and .tag != $release.tag)))
           ' manifest.json > manifest.json.tmp && mv manifest.json.tmp manifest.json
+
+          if ! jq -e . manifest.json >/dev/null; then
+            echo "Error: generated manifest.json is not valid JSON"
+            exit 1
+          fi
 
           if jq -e '.releases[]?.archives[]?.url | test("natyusha/ShokoRelay")' manifest.json >/dev/null; then
             echo "Error: refusing to publish a manifest that points at original upstream downloads"
