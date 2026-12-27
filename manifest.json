@@ -18,5 +18,34 @@
     "animethemes"
   ],
   "is_meta": false,
-  "releases": []
+  "releases": [
+    {
+      "version": "1.2.1",
+      "tag": "v1.2.1",
+      "source_revision": "bb88febe8d8092d87ec8fd37208dee64b0e3de59",
+      "released_at": "2026-12-27T15:16:43Z",
+      "channel": "Stable",
+      "release_notes": "First public release of this fork.\n\n- Keeps the original plugin ID so Shoko can upgrade an existing Shoko Relay install.\n- Credits natyusha as original author and Rackoy for fork maintenance.\n- Targets Shoko Server 6.0.1 / Shoko.Abstractions 6.0.1.\n- Includes the current Groups, VFS, Image Sync, and metadata work.\n\nInstall or upgrade from:\nhttps://raw.githubusercontent.com/Rackoy06/ShokoRelay/metadata/manifest.json\n\nDisable the upstream Shoko Relay repository first. Both feeds use the same plugin ID.",
+      "archives": [
+        {
+          "runtime": "linux-arm64",
+          "abstraction": "6.0.1",
+          "url": "https://github.com/Rackoy06/ShokoRelay/releases/download/v1.2.1/ShokoRelay-v1.2.1_linux-arm64.zip",
+          "checksum": "sha256:54d0a090fb8ad390d6a2c8ca000a63d80d2d8484947152c0a8583ab2c7e6593b"
+        },
+        {
+          "runtime": "linux-x64",
+          "abstraction": "6.0.1",
+          "url": "https://github.com/Rackoy06/ShokoRelay/releases/download/v1.2.1/ShokoRelay-v1.2.1_linux-x64.zip",
+          "checksum": "sha256:3a839d2853505b11e6c2066e55d4e3f0d270419fdb2c02369a42fcf453fbbec1"
+        },
+        {
+          "runtime": "win-x64",
+          "abstraction": "6.0.1",
+          "url": "https://github.com/Rackoy06/ShokoRelay/releases/download/v1.2.1/ShokoRelay-v1.2.1_win-x64.zip",
+          "checksum": "sha256:e80bc1086ce02ac101ea16abcd2ae73812a42d6ac7ad37098ec5faefeb40a4e7"
+        }
+      ]
+    }
+  ]
 }
