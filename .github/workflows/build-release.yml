@@ -7,18 +7,156 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Tag or branch to build from (e.g. v1.0.0 or master)"
+        description: "Tag or branch to build from (e.g. v1.2.1, v1.2.1-dev.1, v1.2.1-rc.1 or shoko-groups)"
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  METADATA_BRANCH: metadata
+  PLUGIN_GUID: 2b0f5a7e-3d2b-4f3d-9e6b-7f0a6b2d8c9a
 
 jobs:
-  publish:
-    name: Build & attach ${{ matrix.rid }}
+  prepare:
+    name: Validate release inputs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+      is_tag: ${{ steps.vars.outputs.is_tag }}
+      file_ver: ${{ steps.vars.outputs.file_ver }}
+      version_base: ${{ steps.vars.outputs.version_base }}
+      prerelease_suffix: ${{ steps.vars.outputs.prerelease_suffix }}
+      is_dev: ${{ steps.vars.outputs.is_dev }}
+      channel: ${{ steps.vars.outputs.channel }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.inputs.tag_name || github.event.release.tag_name }}
+          fetch-depth: 0
+
+      - name: Set Version Variables
+        id: vars
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$RELEASE_TAG"
+          fi
+
+          if [[ -z "$TAG" ]]; then
+            echo "Error: No tag or branch was supplied"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z][0-9A-Za-z.-]*))?$ ]]; then
+            VERSION_BASE="${BASH_REMATCH[1]}"
+            PRERELEASE_SUFFIX="${BASH_REMATCH[3]}"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "version_base=$VERSION_BASE" >> "$GITHUB_OUTPUT"
+            echo "prerelease_suffix=$PRERELEASE_SUFFIX" >> "$GITHUB_OUTPUT"
+
+            PROJECT_VERSION=$(grep -oP '<Version>\K[^<]+' Directory.Build.props | head -1)
+            if [ -z "$PROJECT_VERSION" ]; then
+              echo "Error: Missing Version in Directory.Build.props"
+              exit 1
+            fi
+            if [ "$VERSION_BASE" != "$PROJECT_VERSION" ]; then
+              echo "Error: Tag $TAG has base version $VERSION_BASE, which does not match project version $PROJECT_VERSION"
+              exit 1
+            fi
+
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              IS_PRERELEASE=$(gh release view "$TAG" --repo "$REPOSITORY" --json isPrerelease -q .isPrerelease)
+            else
+              IS_PRERELEASE="$RELEASE_PRERELEASE"
+            fi
+
+            if [[ -n "$PRERELEASE_SUFFIX" && "$IS_PRERELEASE" != "true" ]]; then
+              echo "Error: Tag $TAG has prerelease suffix '$PRERELEASE_SUFFIX', but the GitHub release is not marked as a prerelease"
+              exit 1
+            fi
+
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              if [[ -n "$PRERELEASE_SUFFIX" ]]; then
+                FILE_VER="$TAG"
+              else
+                FILE_VER="v${VERSION_BASE}-dev"
+              fi
+              echo "file_ver=$FILE_VER" >> "$GITHUB_OUTPUT"
+              echo "is_dev=true" >> "$GITHUB_OUTPUT"
+              echo "channel=Dev" >> "$GITHUB_OUTPUT"
+            else
+              if [[ -n "$PRERELEASE_SUFFIX" ]]; then
+                echo "Error: Stable releases cannot use a prerelease suffix"
+                exit 1
+              fi
+              echo "file_ver=v${VERSION_BASE}" >> "$GITHUB_OUTPUT"
+              echo "is_dev=false" >> "$GITHUB_OUTPUT"
+              echo "channel=Stable" >> "$GITHUB_OUTPUT"
+            fi
+          elif [[ "$TAG" =~ ^v ]]; then
+            echo "Error: Invalid release tag '$TAG'. Use v1.2.1 for Stable, or v1.2.1-dev.1 / v1.2.1-rc.1 for Dev."
+            exit 1
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "file_ver=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version_base=" >> "$GITHUB_OUTPUT"
+            echo "prerelease_suffix=" >> "$GITHUB_OUTPUT"
+            echo "is_dev=true" >> "$GITHUB_OUTPUT"
+            echo "channel=Dev" >> "$GITHUB_OUTPUT"
+          else
+            echo "Error: Release tag '$TAG' is invalid"
+            exit 1
+          fi
+
+      - name: Require the metadata branch for tagged releases
+        if: steps.vars.outputs.is_tag == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/${METADATA_BRANCH}:refs/remotes/origin/${METADATA_BRANCH}"
+          git show "origin/${METADATA_BRANCH}:manifest.json" > /tmp/live-manifest.json
+          LIVE_ID=$(jq -r .id /tmp/live-manifest.json)
+          if [ "$LIVE_ID" != "$PLUGIN_GUID" ]; then
+            echo "Error: metadata manifest id '$LIVE_ID' does not match the plugin GUID"
+            exit 1
+          fi
+          if jq -e '.releases[]?.archives[]?.url | test("natyusha/ShokoRelay")' /tmp/live-manifest.json >/dev/null; then
+            echo "Error: metadata manifest still contains original upstream release downloads"
+            exit 1
+          fi
+          LIVE_REPO=$(jq -r .repository_url /tmp/live-manifest.json)
+          if [ "$LIVE_REPO" != "https://github.com/Rackoy06/ShokoRelay" ]; then
+            echo "Error: metadata manifest repository_url '$LIVE_REPO' is not the fork repository"
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.rid }}
+    needs: [prepare]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: ubuntu-latest
@@ -27,140 +165,314 @@ jobs:
             rid: linux-x64
           - os: windows-latest
             rid: win-x64
-
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.inputs.tag_name || github.event.release.tag_name }}
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v5
         with:
           dotnet-version: "10.0.x"
 
-      - name: Set Version Variables
-        id: vars
+      - name: Publish
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ github.event.inputs.tag_name || github.event.release.tag_name }}"
-
-          # Check if the input/release reference looks like a standard tag (e.g. starts with v)
-          if [[ "$TAG" =~ ^v[0-9] ]]; then
-            echo "is_tag=true" >> $GITHUB_OUTPUT
-            VERSION="${TAG#v}"
-            # Strip the 4th digit (revision) for filenames (1.0.0.1 -> 1.0.0)
-            VERSION_BASE=$(echo "$VERSION" | cut -d'.' -f1-3)
-
-            # Determine if this is a pre-release (Dev channel)
-            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-              IS_PRERELEASE=$(gh release view "$TAG" --repo "${{ github.repository }}" --json isPrerelease -q .isPrerelease)
-            else
-              IS_PRERELEASE="${{ github.event.release.prerelease }}"
-            fi
-
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              echo "file_ver=v${VERSION_BASE}-dev" >> $GITHUB_OUTPUT
-              echo "is_dev=true" >> $GITHUB_OUTPUT
-            else
-              echo "file_ver=v${VERSION_BASE}" >> $GITHUB_OUTPUT
-              echo "is_dev=false" >> $GITHUB_OUTPUT
-            fi
-          else
-            # Fallback for branch-based test builds
-            echo "is_tag=false" >> $GITHUB_OUTPUT
-            echo "file_ver=$TAG" >> $GITHUB_OUTPUT
-            echo "is_dev=true" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Publish
-        run: dotnet publish ShokoRelay/ShokoRelay.csproj -c Release -r ${{ matrix.rid }} --no-self-contained -o publish
-        env:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-          RELEASE_CHANNEL: ${{ steps.vars.outputs.is_dev == 'true' && 'Dev' || 'Stable' }}
+          RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
+          RID: ${{ matrix.rid }}
+        run: dotnet publish ShokoRelay/ShokoRelay.csproj -c Release -r "$RID" --no-self-contained -o publish
+
+      - name: Verify publish output
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f publish/ShokoRelay.dll
+          test -f publish/ShokoRelay.deps.json
+          test -f publish/dashboard/dashboard.cshtml
+          if [ -f publish/Shoko.Abstractions.dll ] || [ -f publish/Shoko.QueueProcessor.dll ]; then
+            echo "Error: publish output must not include Shoko runtime assemblies"
+            exit 1
+          fi
 
       - name: Package ZIP (Linux)
         if: runner.os == 'Linux'
         id: pkg_linux
         shell: bash
+        env:
+          FILE_VER: ${{ needs.prepare.outputs.file_ver }}
+          RID: ${{ matrix.rid }}
         run: |
-          ZIP_NAME="ShokoRelay-${{ steps.vars.outputs.file_ver }}_${{ matrix.rid }}.zip"
+          set -euo pipefail
+          ZIP_NAME="ShokoRelay-${FILE_VER}_${RID}.zip"
           cd publish
           zip -r "../$ZIP_NAME" .
-          echo "zip_path=$ZIP_NAME" >> $GITHUB_OUTPUT
+          echo "zip_path=$ZIP_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Package ZIP (Windows)
         if: runner.os == 'Windows'
         id: pkg_win
         shell: pwsh
+        env:
+          FILE_VER: ${{ needs.prepare.outputs.file_ver }}
+          RID: ${{ matrix.rid }}
         run: |
-          $ZipName = "ShokoRelay-${{ steps.vars.outputs.file_ver }}_${{ matrix.rid }}.zip"
+          $ZipName = "ShokoRelay-$($env:FILE_VER)_$($env:RID).zip"
           Compress-Archive -Path publish\* -DestinationPath "$env:GITHUB_WORKSPACE\$ZipName" -Force
           echo "zip_path=$ZipName" >> $env:GITHUB_OUTPUT
 
-      - name: Upload asset to GitHub Release
-        if: steps.vars.outputs.is_tag == 'true'
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ShokoRelay-${{ matrix.rid }}
+          path: ${{ runner.os == 'Windows' && steps.pkg_win.outputs.zip_path || steps.pkg_linux.outputs.zip_path }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Upload verified release assets
+    needs: [prepare, build]
+    if: needs.prepare.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.repository }}-release-assets-${{ needs.prepare.outputs.tag }}
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - name: Download all runtime archives
+        uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all three archives
+        shell: bash
+        env:
+          FILE_VER: ${{ needs.prepare.outputs.file_ver }}
+        run: |
+          set -euo pipefail
+          for RID in linux-arm64 linux-x64 win-x64; do
+            ZIP="dist/ShokoRelay-${FILE_VER}_${RID}.zip"
+            if [ ! -f "$ZIP" ]; then
+              echo "Error: Missing verified archive $ZIP"
+              exit 1
+            fi
+            LISTING="$RUNNER_TEMP/archive-listing-${RID}.txt"
+            unzip -l "$ZIP" > "$LISTING"
+            if ! grep -q 'ShokoRelay.dll' "$LISTING"; then
+              echo "Error: $ZIP is missing ShokoRelay.dll"
+              exit 1
+            fi
+            if ! grep -Eq 'dashboard[/\\]dashboard\.cshtml' "$LISTING"; then
+              echo "Error: $ZIP is missing dashboard/dashboard.cshtml"
+              exit 1
+            fi
+            if grep -Eq 'Shoko\.(Abstractions|QueueProcessor)\.dll' "$LISTING"; then
+              echo "Error: $ZIP contains a Shoko runtime assembly"
+              exit 1
+            fi
+          done
+
+      - name: Inspect existing release assets
+        id: existing
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.tag_name || github.event.release.tag_name }}
-          ZIP_PATH: ${{ runner.os == 'Windows' && steps.pkg_win.outputs.zip_path || steps.pkg_linux.outputs.zip_path }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          FILE_VER: ${{ needs.prepare.outputs.file_ver }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" "$ZIP_PATH" --clobber
+          set -euo pipefail
+          ASSET_LIST="$RUNNER_TEMP/existing-release-assets.txt"
+          gh release view "$TAG" --repo "$REPOSITORY" --json assets --jq '.assets[].name' > "$ASSET_LIST"
+          PRESENT=0
+          for RID in linux-arm64 linux-x64 win-x64; do
+            ZIP="ShokoRelay-${FILE_VER}_${RID}.zip"
+            if grep -Fxq "$ZIP" "$ASSET_LIST"; then
+              PRESENT=$((PRESENT + 1))
+              echo "Existing release asset found: $ZIP"
+            fi
+          done
 
-      - name: Upload Artifacts
-        if: steps.vars.outputs.is_tag == 'false'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ShokoRelay-${{ steps.vars.outputs.file_ver }}-${{ matrix.rid }}
-          path: ${{ runner.os == 'Windows' && steps.pkg_win.outputs.zip_path || steps.pkg_linux.outputs.zip_path }}
+          echo "asset_list=$ASSET_LIST" >> "$GITHUB_OUTPUT"
+
+          if [ "$PRESENT" -eq 3 ]; then
+            echo "All three expected release assets already exist; skipping upload"
+            echo "upload_needed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$PRESENT" -eq 0 ]; then
+            echo "upload_needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Error: Release $TAG already has $PRESENT of 3 expected ZIP assets. Refusing to overwrite or delete the existing assets."
+            exit 1
+          fi
+
+      - name: Upload complete archive set
+        id: upload
+        if: steps.existing.outputs.upload_needed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          FILE_VER: ${{ needs.prepare.outputs.file_ver }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          CREATED_ASSETS="$RUNNER_TEMP/created-release-assets.txt"
+          : > "$CREATED_ASSETS"
+          echo "created_assets_file=$CREATED_ASSETS" >> "$GITHUB_OUTPUT"
+
+          for RID in linux-arm64 linux-x64 win-x64; do
+            ZIP="ShokoRelay-${FILE_VER}_${RID}.zip"
+            echo "$ZIP" >> "$CREATED_ASSETS"
+            gh release upload "$TAG" "dist/${ZIP}" --repo "$REPOSITORY"
+          done
+
+      - name: Remove assets created by this run
+        if: failure() && steps.upload.outcome == 'failure'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          FILE_VER: ${{ needs.prepare.outputs.file_ver }}
+          REPOSITORY: ${{ github.repository }}
+          CREATED_ASSETS: ${{ steps.upload.outputs.created_assets_file }}
+          INITIAL_ASSETS: ${{ steps.existing.outputs.asset_list }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CREATED_ASSETS" ] || [ ! -f "$CREATED_ASSETS" ]; then
+            echo "No upload attempts were recorded by this run"
+            exit 0
+          fi
+          if [ -z "$INITIAL_ASSETS" ] || [ ! -f "$INITIAL_ASSETS" ]; then
+            echo "Error: Initial release asset inspection is missing; refusing to delete any assets"
+            exit 1
+          fi
+
+          CURRENT_ASSETS="$RUNNER_TEMP/current-release-assets.txt"
+          gh release view "$TAG" --repo "$REPOSITORY" --json assets --jq '.assets[].name' > "$CURRENT_ASSETS"
+
+          while IFS= read -r ZIP; do
+            if [ -z "$ZIP" ]; then
+              continue
+            fi
+            case "$ZIP" in
+              "ShokoRelay-${FILE_VER}_linux-arm64.zip"|"ShokoRelay-${FILE_VER}_linux-x64.zip"|"ShokoRelay-${FILE_VER}_win-x64.zip")
+                ;;
+              *)
+                echo "Skipping unexpected asset name $ZIP"
+                continue
+                ;;
+            esac
+            if grep -Fxq "$ZIP" "$INITIAL_ASSETS"; then
+              echo "Skipping previously existing asset $ZIP"
+              continue
+            fi
+            if grep -Fxq "$ZIP" "$CURRENT_ASSETS"; then
+              gh release delete-asset "$TAG" "$ZIP" --repo "$REPOSITORY" --yes || true
+            fi
+          done < "$CREATED_ASSETS"
 
   update-manifest:
     name: Update plugin manifest
-    needs: [publish]
-    # Run if triggered by release (published) or tag dispatch.
-    if: startsWith(github.event.inputs.tag_name, 'v') || github.event_name == 'release'
+    needs: [prepare, publish-release]
+    if: needs.prepare.outputs.is_tag == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.repository }}-manifest-update
+      queue: max
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: metadata
           fetch-depth: 0
 
       - name: Update Manifest
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_BASE: ${{ needs.prepare.outputs.version_base }}
+          PRERELEASE_SUFFIX: ${{ needs.prepare.outputs.prerelease_suffix }}
+          FILE_VER: ${{ needs.prepare.outputs.file_ver }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          TAG="${{ github.event.inputs.tag_name || github.event.release.tag_name }}"
-          VERSION="${TAG#v}"
+          set -euo pipefail
+
+          git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
           SOURCE_REVISION=$(git rev-list -n 1 "$TAG")
 
-          # Extract Shoko.Abstractions version dynamically from csproj
-          ABSTRACTION_VERSION=$(grep -oP 'PackageReference Include="Shoko\.Abstractions" Version="\K[^"]+' ShokoRelay/ShokoRelay.csproj | head -1)
+          ABSTRACTION_VERSION=$(git show "${TAG}:ShokoRelay/ShokoRelay.csproj" | grep -oP 'PackageReference Include="Shoko\.Abstractions" Version="\K[^"]+' | head -1)
           if [ -z "$ABSTRACTION_VERSION" ]; then
             echo "Error: Missing Shoko.Abstractions version in ShokoRelay.csproj"
             exit 1
           fi
-          ABSTRACTION_VERSION=$(echo "$ABSTRACTION_VERSION" | cut -d'-' -f1) # Strip the pre-release suffix for manifest compatibility (Remove if pre-release versions are supported in the future)
+          if [[ "$ABSTRACTION_VERSION" == *-* ]]; then
+            echo "Error: Refusing to publish a prerelease Shoko.Abstractions version '$ABSTRACTION_VERSION'. Shoko Server 6.0.1 requires a stable abstraction such as 6.0.1."
+            exit 1
+          fi
+          if [[ ! "$ABSTRACTION_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Shoko.Abstractions version '$ABSTRACTION_VERSION' is not a stable x.y.z value"
+            exit 1
+          fi
+          if [[ "$CHANNEL" == "Stable" && "$ABSTRACTION_VERSION" != "6.0.1" ]]; then
+            echo "Error: Stable releases for this fork currently target Shoko.Abstractions 6.0.1, not '$ABSTRACTION_VERSION'"
+            exit 1
+          fi
 
-          # Fetch release metadata from API (including the body for release_notes)
-          RELEASE_DATA=$(gh release view "$TAG" --repo "${{ github.repository }}" --json publishedAt,isPrerelease,body)
+          RELEASE_DATA=$(gh release view "$TAG" --repo "$REPOSITORY" --json publishedAt,isPrerelease,body)
           RELEASED_AT=$(echo "$RELEASE_DATA" | jq -r .publishedAt)
-          IS_PRERELEASE=$(echo "$RELEASE_DATA" | jq -r .isPrerelease)
           RELEASE_NOTES=$(echo "$RELEASE_DATA" | jq -r .body)
-          CHANNEL=$([[ "$IS_PRERELEASE" == "true" ]] && echo "Dev" || echo "Stable")
+          if [ "$RELEASE_NOTES" = "null" ]; then
+            RELEASE_NOTES=""
+          fi
 
-          # Download all release assets
-          gh release download "$TAG" --repo "${{ github.repository }}" --pattern "ShokoRelay-v*.zip"
+          MANIFEST_VERSION="$VERSION_BASE"
+          if [[ "$CHANNEL" == "Dev" ]]; then
+            if [[ "$PRERELEASE_SUFFIX" =~ ^dev\.([0-9]+)$ ]]; then
+              MANIFEST_VERSION="${VERSION_BASE}-dev.${BASH_REMATCH[1]}"
+            else
+              EXISTING_VERSION=$(jq -r --arg tag "$TAG" '.releases[] | select(.tag == $tag) | .version' manifest.json | head -1)
+              if [[ -n "$EXISTING_VERSION" ]]; then
+                MANIFEST_VERSION="$EXISTING_VERSION"
+              else
+                NEXT_DEV=$(jq -r --arg base "$VERSION_BASE" '
+                  [.releases[]
+                    | select(.channel == "Dev")
+                    | .version
+                    | select(startswith($base + "-dev."))
+                    | sub("^" + $base + "-dev\\."; "")
+                    | tonumber]
+                  | if length == 0 then 1 else (max + 1) end
+                ' manifest.json)
+                MANIFEST_VERSION="${VERSION_BASE}-dev.${NEXT_DEV}"
+              fi
+            fi
+          fi
 
-          # Build archives JSON array
+          if [[ "$CHANNEL" == "Stable" && ! "$MANIFEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Stable manifest version '$MANIFEST_VERSION' is invalid"
+            exit 1
+          fi
+          if [[ "$CHANNEL" == "Dev" && ! "$MANIFEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
+            echo "Error: Dev manifest version '$MANIFEST_VERSION' is invalid"
+            exit 1
+          fi
+
+          gh release download "$TAG" --repo "$REPOSITORY" --pattern "ShokoRelay-${FILE_VER}_*.zip"
+
           ARCHIVES_JSON="[]"
-          shopt -s nullglob
-          for ZIP in ShokoRelay-v*.zip; do
-            RID=$(echo "$ZIP" | sed -E 's/.*_(.*)\.zip/\1/')
+          for RID in linux-arm64 linux-x64 win-x64; do
+            ZIP="ShokoRelay-${FILE_VER}_${RID}.zip"
+            if [ ! -f "$ZIP" ]; then
+              echo "Error: Missing release archive $ZIP"
+              exit 1
+            fi
             CHECKSUM="sha256:$(sha256sum "$ZIP" | awk '{ print $1 }')"
-            URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${ZIP}"
+            URL="https://github.com/${REPOSITORY}/releases/download/${TAG}/${ZIP}"
             ARCHIVE_ENTRY=$(jq -n \
               --arg runtime "$RID" \
               --arg abstraction "$ABSTRACTION_VERSION" \
@@ -171,7 +483,7 @@ jobs:
           done
 
           RELEASE_ENTRY=$(jq -n \
-            --arg version "$VERSION" \
+            --arg version "$MANIFEST_VERSION" \
             --arg tag "$TAG" \
             --arg source_revision "$SOURCE_REVISION" \
             --arg released_at "$RELEASED_AT" \
@@ -181,10 +493,22 @@ jobs:
             '{version: $version, tag: $tag, source_revision: $source_revision, released_at: $released_at, channel: $channel, release_notes: $release_notes, archives: $archives}')
 
           jq --argjson release "$RELEASE_ENTRY" '
-            .releases |= [ $release ] + (. | map(select(.version != $release.version)))
+            .releases |= [ $release ] + (. | map(select(.version != $release.version and .tag != $release.tag)))
           ' manifest.json > manifest.json.tmp && mv manifest.json.tmp manifest.json
 
-          # Exit cleanly without committing if the manifest hasn't actually changed
+          if jq -e '.releases[]?.archives[]?.url | test("natyusha/ShokoRelay")' manifest.json >/dev/null; then
+            echo "Error: refusing to publish a manifest that points at original upstream downloads"
+            exit 1
+          fi
+          if [ "$(jq -r .repository_url manifest.json)" != "https://github.com/${REPOSITORY}" ]; then
+            echo "Error: refusing to publish a manifest whose repository_url is not this fork"
+            exit 1
+          fi
+          if jq -e --arg prefix "https://github.com/${REPOSITORY}/releases/download/" '[.releases[]?.archives[]?.url | startswith($prefix) | not] | any' manifest.json >/dev/null; then
+            echo "Error: refusing to publish a manifest whose archive URLs are not hosted on this fork"
+            exit 1
+          fi
+
           if git diff --quiet manifest.json; then
             echo "manifest.json unchanged, skipping commit"
             exit 0
@@ -194,4 +518,4 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add manifest.json
           git commit -m "ci: update manifest for ${TAG}"
-          git push origin HEAD:master
+          git push origin HEAD:metadata

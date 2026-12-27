@@ -463,7 +463,7 @@ public partial class AnimeThemesMp3Generator(
                 foreach (var vfsPath in vfsPaths)
                 {
                     if (!Settings.Advanced.DisableVfsGeneration)
-                        fileSystem.CreateDirectory(vfsPath);
+                        VfsArtworkOwnership.CreateOwnedDirectory(vfsPath, vfsPath, fileSystem);
                     string destination = Path.Combine(vfsPath, "Theme.mp3");
 
                     // In batch runs, avoid overwriting an existing primary Theme.mp3 symlink from a secondary override series
@@ -473,6 +473,7 @@ public partial class AnimeThemesMp3Generator(
                     logger.LogDebug("AnimeThemes MP3: Linking Theme.mp3 to VFS -> {Destination}", destination);
                     if (VfsShared.TryCreateLink(themePath, destination, logger, fileSystem))
                     {
+                        VfsArtworkOwnership.Record(vfsPath, destination, themePath, fileSystem);
                         vfsLink = destination; // Track the last successful link to trigger the Plex refresh
                         vfsLinksCreated++;
                     }

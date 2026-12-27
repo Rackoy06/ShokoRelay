@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Shoko.Abstractions.Metadata.Containers;
+using Shoko.Abstractions.Metadata.Image;
 using Shoko.Abstractions.Video.Services;
 using static ShokoRelay.Plex.PlexMapping;
 
@@ -77,6 +78,8 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
     /// <param name="TvdbThemeUrl">Pre-resolved Plex TVDB theme music URL.</param>
     /// <param name="AniListRating">Pre-resolved AniList series rating.</param>
     /// <param name="GroupCollectionName">Pre-resolved group collection name.</param>
+    /// <param name="ShowSummary">Optional mapped-group show summary when the group has a custom overview.</param>
+    /// <param name="MappedGroup">The mapped top-level Shoko group, if this show represents a group.</param>
     public record SeriesContext(
         IShokoSeries Series,
         ISeries? TmdbSeries,
@@ -92,7 +95,9 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
         TagItem[]? Studios = null,
         string? TvdbThemeUrl = null,
         double? AniListRating = null,
-        string? GroupCollectionName = null
+        string? GroupCollectionName = null,
+        string? ShowSummary = null,
+        IShokoGroup? MappedGroup = null
     )
     {
         /// <summary>Caches season metadata and artwork per season number within this context.</summary>
@@ -126,19 +131,30 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
             var shokoOrdering = MapHelper.GetPreferredShokoOrdering(primarySeries);
             var preferredOrderingId = shokoOrdering == null ? MapHelper.GetPreferredTmdbOrderingId(primarySeries) : null;
             var (rating, isAdult) = ContentRatingHelper.GetContentRatingAndAdult(primarySeries, tmdbMovie ?? (tmdbSeries as IWithContentRatings));
-            string? primaryThumb = primarySeries.GetPreferredImageUrl(ImageEntityType.Primary, currentSettings.TmdbImageLanguage)
-                ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Primary, currentSettings.TmdbImageLanguage);
-            string? primaryArt = primarySeries.GetPreferredImageUrl(ImageEntityType.Backdrop, currentSettings.TmdbImageLanguage)
-                ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Backdrop, currentSettings.TmdbImageLanguage);
+            var mappedGroup = GroupMappingHelper.TryGetMappedGroup(primarySeries, metadataService);
+            bool preferShokoGroupMetadata = mappedGroup != null;
+            string? primaryThumb = preferShokoGroupMetadata
+                ? MetadataPriority.ResolveGroupShokoImage(mappedGroup, ImageEntityType.Primary) is { } groupPoster
+                    ? ImageHelper.GetImageUrl(groupPoster)
+                    : primarySeries.GetPreferredImageUrl(ImageEntityType.Primary, currentSettings.TmdbImageLanguage)
+                        ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Primary, currentSettings.TmdbImageLanguage)
+                : primarySeries.GetPreferredImageUrl(ImageEntityType.Primary, currentSettings.TmdbImageLanguage) ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Primary, currentSettings.TmdbImageLanguage);
+            string? primaryArt = preferShokoGroupMetadata
+                ? MetadataPriority.ResolveGroupShokoImage(mappedGroup, ImageEntityType.Backdrop) is { } groupBackdrop
+                    ? ImageHelper.GetImageUrl(groupBackdrop)
+                    : primarySeries.GetPreferredImageUrl(ImageEntityType.Backdrop, currentSettings.TmdbImageLanguage)
+                        ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Backdrop, currentSettings.TmdbImageLanguage)
+                : primarySeries.GetPreferredImageUrl(ImageEntityType.Backdrop, currentSettings.TmdbImageLanguage) ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Backdrop, currentSettings.TmdbImageLanguage);
             var studios = CastHelper.GetStudioTags(primarySeries, metadataService);
             string? tvdbThemeUrl = currentSettings.PlexThemeMusic ? PlexHelper.GetTvdbThemeUrl(tmdbSeries) : null;
             double? anilistRating = ResolveAniListRating(primarySeries);
             string? groupCollectionName = primarySeries.TopLevelGroupID > 0 ? GetGroupCollectionName(primarySeries.TopLevelGroupID) : null;
+            string? showSummary = preferShokoGroupMetadata && mappedGroup is { HasCustomOverview: true } ? TextHelper.ResolveCollectionDescription(mappedGroup, primarySeries) : null;
             return new SeriesContext(
                 primarySeries,
                 tmdbSeries,
                 tmdbMovie,
-                TextHelper.ResolveFullSeriesTitles(primarySeries, tmdbMovie),
+                preferShokoGroupMetadata ? TextHelper.ResolveMappedShowTitles(primarySeries, mappedGroup) : TextHelper.ResolveFullSeriesTitles(primarySeries, tmdbMovie, useShokoPreferredTitle: true),
                 rating ?? "",
                 isAdult,
                 fileData,
@@ -149,7 +165,9 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
                 studios,
                 tvdbThemeUrl,
                 anilistRating,
-                groupCollectionName
+                groupCollectionName,
+                showSummary,
+                mappedGroup
             );
         }
 
@@ -236,6 +254,10 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
         if (groupSeries.Count <= 1)
             return null;
 
+        // When Shoko groups are mapped as seasons, a multi-series group is already one Plex show and does not need a collection.
+        if (UseShokoGroupStructure && groupSeries.Count > 1)
+            return null;
+
         var primaryIds = new HashSet<int>();
         foreach (var member in groupSeries)
             if (member.Videos.Any(video => !video.IsIgnored) && primaryIds.Add(OverrideHelper.GetPrimary(member.LocalID, metadataService)) && primaryIds.Count > 1)
@@ -308,6 +330,12 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
             : tmdbMovie?.Rating > 0 ? tmdbMovie.Rating
             : null;
         double? anidbRating = series.Rating > 0 ? series.Rating : (series.Episodes.FirstOrDefault() is { Rating: > 0 } episode ? episode.Rating : null);
+        bool preferShokoGroupMetadata = context.MappedGroup != null;
+        string seriesSummary =
+            context.ShowSummary is { Length: > 0 } groupSummary ? groupSummary
+            : TextHelper.GetPreferredShokoDescription(series) is { Length: > 0 } shokoSummary ? shokoSummary
+            : TextHelper.GetSanitizedDescription(series, tmdbMovie, tmdbSeries);
+        string imageLanguage = preferShokoGroupMetadata ? "SHOKO" : settings.TmdbImageLanguage;
         // csharpier-ignore
         return new()
         {
@@ -323,14 +351,16 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
             ["originalTitle"]         = context.Titles.OriginalTitle,
             ["titleSort"]             = context.Titles.SortTitle,
             ["year"]                  = series.AirDate?.Year ?? tmdbMovie?.ReleaseDate?.Year,
-            ["summary"]               = TextHelper.GetSanitizedDescription(series, tmdbMovie, tmdbSeries),
+            ["summary"]               = seriesSummary,
             ["isAdult"]               = context.IsAdult,
             ["duration"]              = duration,
             //["tagline"]             = TMDB has this but it is not exposed
             ["studio"]                = studios.FirstOrDefault()?.Tag,
             ["theme"]                 = context.TvdbThemeUrl,
 
-            ["Image"]                 = ImageHelper.GenerateImageArray(series, context.Titles.DisplayTitle, settings.AddEveryImage, settings.TmdbImageLanguage),
+            ["Image"]                 = preferShokoGroupMetadata && context.MappedGroup != null
+                ? GenerateCollectionImageArray(context.MappedGroup, series, context.Titles.DisplayTitle, settings.AddEveryImage, "SHOKO")
+                : ImageHelper.GenerateImageArray(series, context.Titles.DisplayTitle, settings.AddEveryImage, imageLanguage),
             //["OriginalImage"]       = Should be able to implement this but might make more sense to leave it to Shoko
             ["Genre"]                 = TagHelper.GetFilteredTags(series, tmdbSeries ?? (IWithTags?)tmdbMovie, metadataService),
             ["Guid"]                  = BuildXrefGuidArray(series, tmdbSeries, tmdbMovie),
@@ -485,7 +515,7 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
             ["parentArt"]             = context.PrimaryArtUrl,
             ["index"]                 = seasonNumber,
 
-            ["Image"]                 = BuildCoverPosterArray(series, seasonCache.SeasonTitle, settings.AddEveryImage, settings.TmdbImageLanguage, seasonCache.Posters),
+            ["Image"]                 = BuildCoverPosterArray(series, seasonCache.SeasonTitle, settings.AddEveryImage, GroupMappingHelper.IsMappedSeries(series, metadataService) ? "SHOKO" : settings.TmdbImageLanguage, seasonCache.Posters),
             ["Guid"]                  = BuildSeasonXrefGuidArray(seasonCache.TmdbSeason),
             //["OriginalImage"]       = Should be able to implement this but might make more sense to leave it to Shoko
         };
@@ -522,18 +552,19 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
             : TextHelper.ResolveEpisodeTitle(episode, resolvedActualTitle, resolvedTmdbEpisode, metadataService);
 
         string episodeSummary =
-            settings.TmdbEpGroupNames && tmdbEpisode != null
+            TextHelper.GetPreferredShokoDescription(episode) is { Length: > 0 } preferredEpisodeSummary ? preferredEpisodeSummary
+            : settings.TmdbEpGroupNames && tmdbEpisode != null
                 ? (
                     isMovieOverride
                         ? TextHelper.GetSanitizedDescription(tmdbEpisode, episode, tmdbMovie, actualSeries, resolvedTmdbEpisode)
                         : TextHelper.GetSanitizedDescription(tmdbEpisode, episode, resolvedTmdbEpisode)
                 )
-                : (isMovieOverride ? TextHelper.GetSanitizedDescription(episode, tmdbMovie, actualSeries, resolvedTmdbEpisode) : TextHelper.GetSanitizedDescription(episode, resolvedTmdbEpisode));
+            : (isMovieOverride ? TextHelper.GetSanitizedDescription(episode, tmdbMovie, actualSeries, resolvedTmdbEpisode) : TextHelper.GetSanitizedDescription(episode, resolvedTmdbEpisode));
 
         var seasonCache = GetOrResolveSeasonCache(context, mapped.Season);
 
-        string? thumb = settings.TmdbThumbnails
-            ? (episode.GetPreferredImageUrl(ImageEntityType.Backdrop, settings.TmdbImageLanguage) ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Backdrop, settings.TmdbImageLanguage))
+        string? thumb = MetadataPriority.ResolvePublishedEpisodeImage(episode, (IWithImages?)resolvedTmdbEpisode ?? tmdbMovie, settings.TmdbThumbnails, settings.TmdbImageLanguage) is { } episodeImage
+            ? ImageHelper.GetImageUrl(episodeImage)
             : null;
 
         var (rating, isAdult) =
@@ -591,7 +622,7 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
             ["grandparentArt"]        = context.PrimaryArtUrl,
             ["parentIndex"]           = mapped.Season,
 
-            ["Image"]                 = settings.TmdbThumbnails ? BuildSnapshotArray(episode, episodeTitle, settings.AddEveryImage, settings.TmdbImageLanguage) : [],
+            ["Image"]                 = BuildEpisodeSnapshotArray(episode, episodeTitle, settings),
             ["Guid"]                  = BuildEpisodeXrefGuidArray(episode, resolvedTmdbEpisode, tmdbMovie, tmdbEpisodes),
             //["OriginalImage"]       = Should be able to implement this but might make more sense to leave it to Shoko
             //["Role"]                = CastHelper.GetCastAndCrew(episode, metadataService), // Large array not used by Plex clients and present in grandparent
@@ -617,7 +648,10 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
     /// <summary>Builds only the Plex image array for a series without evaluating cast, crew, tags, ratings, or summaries.</summary>
     /// <param name="context">The resolved series context.</param>
     /// <returns>An array of series image metadata objects.</returns>
-    public object[] MapSeriesImages(SeriesContext context) => ImageHelper.GenerateImageArray(context.Series, context.Titles.DisplayTitle, Settings.AddEveryImage, Settings.TmdbImageLanguage);
+    public object[] MapSeriesImages(SeriesContext context) =>
+        context.MappedGroup != null
+            ? GenerateCollectionImageArray(context.MappedGroup, context.Series, context.Titles.DisplayTitle, Settings.AddEveryImage, "SHOKO")
+            : ImageHelper.GenerateImageArray(context.Series, context.Titles.DisplayTitle, Settings.AddEveryImage, Settings.TmdbImageLanguage);
 
     /// <summary>Builds only the Plex image array for a standalone movie without evaluating cast, crew, tags, ratings, or summaries.</summary>
     /// <param name="episode">The movie episode metadata.</param>
@@ -639,7 +673,13 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
     public object[] MapSeasonImages(SeriesContext context, int seasonNumber)
     {
         var seasonCache = GetOrResolveSeasonCache(context, seasonNumber);
-        return BuildCoverPosterArray(context.Series, seasonCache.SeasonTitle, Settings.AddEveryImage, Settings.TmdbImageLanguage, seasonCache.Posters);
+        return BuildCoverPosterArray(
+            context.Series,
+            seasonCache.SeasonTitle,
+            Settings.AddEveryImage,
+            GroupMappingHelper.IsMappedSeries(context.Series, metadataService) ? "SHOKO" : Settings.TmdbImageLanguage,
+            seasonCache.Posters
+        );
     }
 
     /// <summary>Builds only the Plex snapshot array for an episode, returning empty immediately when <see cref="RelayConfig.TmdbThumbnails"/> is disabled.</summary>
@@ -649,9 +689,6 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
     /// <returns>An array of episode snapshot image objects.</returns>
     public object[] MapEpisodeImages(IEpisode episode, SeriesContext context, IEpisode? tmdbEpisode = null)
     {
-        if (!Settings.TmdbThumbnails)
-            return [];
-
         var actualSeries = (episode as IShokoEpisode)?.Series ?? context.Series;
         var resolvedTmdbEpisode = tmdbEpisode ?? (episode as IShokoEpisode)?.GetLinkedEpisodes(MetadataSource.TMDB)?.FirstOrDefault() ?? AsTmdb(episode);
         var tmdbMovie = (episode as IShokoEpisode)?.GetLinkedMovies(MetadataSource.TMDB)?.FirstOrDefault() ?? actualSeries.GetLinkedMovies(MetadataSource.TMDB)?.FirstOrDefault();
@@ -661,7 +698,32 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
         string episodeTitle = isMovieOverride
             ? ResolveMovieTitle(episode, actualSeries, tmdbMovie, seriesTitle: inheritedTitle)
             : TextHelper.ResolveEpisodeTitle(episode, resolvedActualTitle, resolvedTmdbEpisode, metadataService);
-        return BuildSnapshotArray(episode, episodeTitle, Settings.AddEveryImage, Settings.TmdbImageLanguage);
+        return BuildEpisodeSnapshotArray(episode, episodeTitle, Settings);
+    }
+
+    /// <summary>Builds the episode snapshot array, always including usable Shoko episode images and adding TMDB thumbnails only when that feature is enabled.</summary>
+    /// <param name="episode">The episode metadata.</param>
+    /// <param name="episodeTitle">The resolved episode title used as image alt text.</param>
+    /// <param name="settings">The active Relay settings.</param>
+    /// <returns>The episode snapshot image objects.</returns>
+    private static object[] BuildEpisodeSnapshotArray(IEpisode episode, string episodeTitle, RelayConfig settings)
+    {
+        var shokoImages = episode.GetAvailableImages(ImageEntityType.Backdrop).Where(MetadataPriority.IsShokoImage).ToList();
+        if (MetadataPriority.GetPreferredImage(episode, ImageEntityType.Backdrop) is { } preferred)
+            shokoImages = [preferred, .. shokoImages.Where(image => image.ID != preferred.ID)];
+
+        IEnumerable<IImage> published = shokoImages;
+        if (settings.TmdbThumbnails)
+            published = ImageHelper.FilterImagesByLanguage(
+                episode.GetAvailableImages(ImageEntityType.Backdrop),
+                settings.TmdbImageLanguage,
+                settings.AddEveryImage,
+                MetadataPriority.GetPreferredImage(episode, ImageEntityType.Backdrop)
+            );
+        else if (!settings.AddEveryImage)
+            published = shokoImages.Take(1);
+
+        return [.. published.Select(image => ImageHelper.CreateImageInfo(image, episodeTitle, "snapshot", forceRemote: settings.AddEveryImage))];
     }
 
     /// <summary>Builds a sorted list of mapped episode metadata objects for a given season.</summary>
@@ -699,14 +761,53 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
     private SeasonMetadataCache GetOrResolveSeasonCache(SeriesContext context, int seasonNumber) => context.SeasonCache.GetOrAdd(seasonNumber, number =>
         {
             var settings = Settings;
+            if (GroupMappingHelper.TryGetSeriesForSeason(context.Series, number, metadataService) is { } groupSeries)
+            {
+                string groupSeasonTitle = TextHelper.ResolveFullSeriesTitles(groupSeries, useShokoPreferredTitle: true).DisplayTitle;
+                string groupSeasonSummary = TextHelper.GetPreferredShokoDescription(groupSeries);
+                if (string.IsNullOrWhiteSpace(groupSeasonSummary))
+                {
+                    var groupTmdbSeries = groupSeries.GetLinkedSeries(MetadataSource.TMDB)?.FirstOrDefault();
+                    var groupTmdbMovie = groupSeries.GetLinkedMovies(MetadataSource.TMDB)?.FirstOrDefault();
+                    groupSeasonSummary = TextHelper.GetSanitizedDescription(groupSeries, groupTmdbMovie, groupTmdbSeries);
+                }
+
+                var mappedSeason = ImageSyncPolicy.ResolveMappedMemberSeason(groupSeries);
+                var preferredPoster = MetadataPriority.GetPreferredImage(mappedSeason, ImageEntityType.Primary) ?? groupSeries.GetShokoPreferredOrAvailableImage(ImageEntityType.Primary);
+                var mappedSeasonImages = mappedSeason?.GetAvailableImages(ImageEntityType.Primary).ToList() ?? [];
+                var groupSeasonImages = mappedSeasonImages.Count > 0 ? mappedSeasonImages : groupSeries.GetAvailableImages(ImageEntityType.Primary).ToList();
+                if (preferredPoster != null)
+                    groupSeasonImages = [preferredPoster, .. groupSeasonImages.Where(image => image.ID != preferredPoster.ID)];
+
+                string? groupThumb =
+                    preferredPoster != null
+                        ? ImageHelper.GetImageUrl(preferredPoster)
+                        : groupSeries.GetLinkedMovies(MetadataSource.TMDB)?.FirstOrDefault()?.GetShokoPreferredOrAvailableImageUrl(ImageEntityType.Primary);
+                List<string>? groupPosters =
+                    groupSeasonImages.Count > 0
+                        ? (settings.AddEveryImage ? [.. groupSeasonImages.Select(static image => ImageHelper.GetImageUrl(image, forceRemote: true))] : [groupThumb!])
+                        : (groupThumb != null ? [groupThumb] : null);
+                return new SeasonMetadataCache(null, null, true, groupSeasonTitle, groupSeasonSummary, groupThumb, groupPosters);
+            }
+
             var (activeSeason, tmdbSeason, useSeasonArt) = ResolveActiveSeason(context, number);
-            string seasonTitle = activeSeason != null && TextHelper.GetTitleByLanguage(activeSeason, settings.TmdbSeasonTitleLanguage) is { Length: > 0 } resolvedTitle ? resolvedTitle : GetSeasonFolder(number);
+            string seasonTitle =
+                activeSeason?.PreferredTitle?.Value is { Length: > 0 } preferredSeasonTitle ? preferredSeasonTitle
+                : activeSeason != null && TextHelper.GetTitleByLanguage(activeSeason, settings.TmdbSeasonTitleLanguage) is { Length: > 0 } resolvedTitle ? resolvedTitle
+                : GetSeasonFolder(number);
             string seasonSummary = activeSeason != null ? TextHelper.GetSanitizedDescription(activeSeason) : string.Empty;
             string? thumb = null;
             List<string>? posters = null;
             if (activeSeason != null && useSeasonArt)
             {
-                var seasonImages = ImageHelper.FilterImagesByLanguage(activeSeason.GetAvailableImages(ImageEntityType.Primary), settings.TmdbImageLanguage, settings.AddEveryImage).ToList();
+                var seasonImages = ImageHelper
+                    .FilterImagesByLanguage(
+                        activeSeason.GetAvailableImages(ImageEntityType.Primary),
+                        settings.TmdbImageLanguage,
+                        settings.AddEveryImage,
+                        MetadataPriority.GetPreferredImage(activeSeason, ImageEntityType.Primary)
+                    )
+                    .ToList();
                 if (seasonImages.Count > 0)
                 {
                     thumb = ImageHelper.GetImageUrl(seasonImages[0], forceRemote: false);
@@ -725,7 +826,7 @@ public partial class PlexMetadata(IMetadataService metadataService, ConfigProvid
         var items = new List<EpisodeDescriptor>();
         var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? preferredOrderingId = context.PreferredOrderingId;
-        bool enforceTmdb = EnforceTmdbNumbering;
+        bool enforceTmdb = EnforceTmdbNumbering && !GroupMappingHelper.IsMappedSeries(context.Series, metadataService);
 
         void AddIfUnique(PlexCoords coords, int? part, IEpisode episode, IEpisode? tmdbEpisode = null)
         {

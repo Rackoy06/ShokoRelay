@@ -154,15 +154,25 @@ public class SourceLinkService(IVideoService videoService, IFileSystem fileSyste
 
                         if (isDirectory)
                         {
-                            if (fileSystem.FileExists(targetPath))
-                                fileSystem.DeleteFile(targetPath);
-                            fileSystem.CreateDirectory(targetPath);
+                            if (fileSystem.FileExists(targetPath) && !VfsArtworkOwnership.TryDeleteOwnedEntry(targetPath, fileSystem, logger))
+                            {
+                                logger.LogWarning("SourceLinkService: Preserving unowned destination '{Path}'", targetPath);
+                                continue;
+                            }
+                            VfsArtworkOwnership.CreateOwnedDirectory(destinationDir, targetPath, fileSystem);
                             foreach (var subFile in fileSystem.GetFilePaths(entry.Path))
-                                if (VfsShared.TryCreateLink(subFile, Path.Combine(targetPath, Path.GetFileName(subFile)), logger, fileSystem, checkVfsDisabled: false))
+                            {
+                                string attachmentDestination = Path.Combine(targetPath, Path.GetFileName(subFile));
+                                if (VfsShared.TryCreateLink(subFile, attachmentDestination, logger, fileSystem, checkVfsDisabled: false))
+                                {
+                                    VfsArtworkOwnership.Record(destinationDir, attachmentDestination, subFile, fileSystem);
                                     attachmentsLinked++;
+                                }
+                            }
                         }
                         else if (VfsShared.TryCreateLink(entry.Path, targetPath, logger, fileSystem, checkVfsDisabled: false))
                         {
+                            VfsArtworkOwnership.Record(destinationDir, targetPath, entry.Path, fileSystem);
                             if (videoService.IsAllowedVideoExtension(targetPath))
                                 dirsToScan.Add(destinationDir);
 
@@ -233,7 +243,8 @@ public class SourceLinkService(IVideoService videoService, IFileSystem fileSyste
 
                     if (entry.IsSymbolicLink)
                     {
-                        VfsShared.DeleteSymbolicLink(fileSystem, entry.Path);
+                        if (!VfsArtworkOwnership.TryDeleteOwnedEntry(entry.Path, fileSystem, logger))
+                            continue;
                         details.Add(entry.Path);
                         logger.LogDebug("SourceLinkService: Purged link -> {Entry}", entry.Path);
                         deleted++;
@@ -243,7 +254,17 @@ public class SourceLinkService(IVideoService videoService, IFileSystem fileSyste
                         // Specifically target the sidecar attachment folders created by the plugin
                         if (entry.Name.EndsWith("_attach", StringComparison.OrdinalIgnoreCase))
                         {
-                            fileSystem.DeleteDirectory(entry.Path, true);
+                            if (!VfsArtworkOwnership.RemoveOwnedEntries(entry.Path, fileSystem, logger) || VfsSafeDelete.EnumerateEntriesWithoutFollowing(entry.Path).Any())
+                            {
+                                logger.LogWarning("SourceLinkService: Preserving attachment folder '{Path}' because it still contains unowned content", entry.Path);
+                                continue;
+                            }
+
+                            if (!VfsArtworkOwnership.TryDeleteOwnedEmptyDirectory(entry.Path, fileSystem, logger))
+                            {
+                                logger.LogWarning("SourceLinkService: Preserving attachment folder '{Path}' because Relay ownership could not be established", entry.Path);
+                                continue;
+                            }
                             details.Add(entry.Path);
                             logger.LogDebug("SourceLinkService: Purged attachment folder -> {Entry}", entry.Path);
                             deleted++;

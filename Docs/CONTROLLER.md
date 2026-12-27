@@ -268,7 +268,7 @@ GET    /plex/automation/run?queue={true|false}                   -> RunPlexAutom
   - `dryRun`: (default false) if true, previews asset and cache deletions without modifying disk, Plex, or `collections_shokorelay.cache`.
 - `ApplyAudienceRatings` updates ratings for a comma-separated list of series IDs based on the configured source (AniDB/TMDB/AniList).
   - `dryRun`: (default false) if true, previews rating changes without modifying Plex.
-- `SyncPlexImages` queries Plex for generated episode thumbnails and scans VFS/collection paths for all local images, uploading and marking them as preferred in Shoko.
+- `SyncPlexImages` queries Plex for generated episode thumbnails and scans VFS, physical media, and collection paths for local images. Existing preferred Shoko images stay preferred unless `Advanced.ImageSyncPreferLocalArtwork` is enabled; otherwise local artwork is uploaded as a non-preferred alternative.
   - The generated episode thumbnails will not be uploaded if `TmdbThumbnails` is enabled or a local thumbnail is present.
   - This includes season posters for default TMDB seasons as well as custom Shoko and alternate TMDB orderings.
 - `RunPlexAutomationNow` triggers collection building, rating application, and image sync (if enabled) back-to-back for all series.
@@ -345,6 +345,7 @@ GET    /vfs/tree/{seriesId}?root={name}                          -> GetVfsTreeSe
 - Any folder name listed in the `Folder Exclusions` setting (plus system folders like `!AnimeThemes`) is ignored during VFS generation.
   - If `PlexLocalExtras` is enabled, all folders and files matching Plex local extra formatting will be ignored as well.
   - If `IncludeStandardCredits` is disabled, standard AniDB `Credits` (OP/ED) episodes from your library are omitted from `Shorts/` unless remapped by an override or ordering.
+- When `Advanced.UseShokoGroupStructure` is enabled, each multi-series top-level Shoko group is consolidated into one VFS/Plex show. The group's main series is the show identity, and every member series becomes one numbered season in Shoko's `AllSeries` order, including movies, OVAs, specials, and extras. All files for a member stay in that member's season. TMDB numbering is skipped for those series. A custom group title, overview, or preferred group image is used for the Plex show when present; otherwise the main series preferred Shoko metadata is used. Empty member seasons keep their assigned numbers but are omitted from Plex until files exist. Conflicting manual VFS overrides are ignored and reported rather than splitting the group.
 - Overrides allow grouping multiple AniDB IDs under a single primary Shoko Series ID for Plex.
   - Secondary IDs must specify a `;S##` or `;S##E##` coordinate suffix when they do not share the same TMDB link as the primary.
   - Some examples include: `2369,4515;s0e101`, or open-ended ranges like `266;1187-*s34`, defaulting to `E1` when `E##` is omitted.

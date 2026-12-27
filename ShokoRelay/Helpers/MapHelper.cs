@@ -59,17 +59,19 @@ public static class MapHelper
     public static SeriesFileData GetSeriesFileData(ISeries series, IMetadataService metadataService)
     {
         var mappings = BuildFileMappings(series, metadataService);
-        return new SeriesFileData(mappings, [.. mappings.Select(static mapping => mapping.Coords.Season).Distinct().OrderBy(static season => season)]);
+        return new SeriesFileData(mappings, CollectPresentSeasons(mappings.Select(static mapping => mapping.Coords.Season)));
     }
 
     /// <summary>Generate consolidated SeriesFileData for the given series, automatically handling TMDB enforcement and VFS override groupings.</summary>
     /// <param name="series">The Shoko series metadata.</param>
     /// <param name="metadataService">Metadata service used for override resolution.</param>
     /// <returns>A SeriesFileData object.</returns>
-    public static SeriesFileData GetConsolidatedSeriesFileData(ISeries series, IMetadataService metadataService) =>
-        OverrideHelper.GetGroup(series.ID.GetNumericID<int>(), metadataService).Select(metadataService.GetShokoSeriesByID).OfType<IShokoSeries>().ToList() is var group && group.Count > 1
+    public static SeriesFileData GetConsolidatedSeriesFileData(ISeries series, IMetadataService metadataService)
+    {
+        return OverrideHelper.GetGroup(series.ID.GetNumericID<int>(), metadataService).Select(metadataService.GetShokoSeriesByID).OfType<IShokoSeries>().ToList() is var group && group.Count > 1
             ? GetSeriesFileDataMerged(group[0], group.Skip(1).Cast<ISeries>(), metadataService)
             : GetSeriesFileData(group.FirstOrDefault() ?? series, metadataService);
+    }
 
     /// <summary>Returns a Shoko series' own non-default <see cref="ISeries.PreferredOrdering"/> (such as a User ordering), if configured.</summary>
     /// <param name="series">The Shoko series metadata.</param>
@@ -81,7 +83,14 @@ public static class MapHelper
     /// <param name="series">The Shoko series metadata.</param>
     /// <returns>Ordering ID or null.</returns>
     public static string? GetPreferredTmdbOrderingId(ISeries series) =>
-        !EnforceTmdbNumbering || GetPreferredShokoOrdering(series) != null ? null
+        !EnforceTmdbNumbering
+        || GetPreferredShokoOrdering(series) != null
+        || (
+            UseShokoGroupStructure
+            && (series as IShokoSeries ?? series.Episodes.OfType<IShokoEpisode>().FirstOrDefault()?.Series) is { } mappedSeries
+            && GroupMappingHelper.IsMappedSeriesId(mappedSeries.LocalID)
+        )
+            ? null
         : (series as IShokoSeries ?? series.Episodes.OfType<IShokoEpisode>().FirstOrDefault()?.Series)?.GetLinkedSeries(MetadataSource.TMDB)?.FirstOrDefault()
             is { PreferredOrdering: { IsDefault: false } preferred }
         && !string.IsNullOrWhiteSpace(preferred.ID.ID)
@@ -109,10 +118,66 @@ public static class MapHelper
             if (extraSeries != null)
                 all.AddRange(BuildFileMappings(extraSeries, metadataService));
 
-        // A single physical crossover file linked to multiple Shoko series in an override group will produce duplicate mappings. This ensures the VFS only builds the file once.
-        var deduped = all.DistinctBy(static mapping => (mapping.Video.LocalID, mapping.Coords, mapping.PartIndex, mapping.IsVariation)).ToList();
-        return new SeriesFileData(deduped, [.. deduped.Select(static mapping => mapping.Coords.Season).Distinct().OrderBy(static season => season)]);
+        // A single physical file linked to several series produces one mapping per series. Identical coordinates collapse to one VFS entry.
+        // Inside a mapped Shoko group, different seasons would otherwise copy the same file into multiple Plex episodes, so keep the earliest AllSeries placement.
+        bool mappedGroup = primary is IShokoSeries shokoPrimary && GroupMappingHelper.IsMappedSeries(shokoPrimary, metadataService);
+        var deduped = DeduplicateMergedMappings(all, mappedGroup);
+        return new SeriesFileData(deduped, CollectPresentSeasons(deduped.Select(static mapping => mapping.Coords.Season)));
     }
+
+    /// <summary>Deduplicates merged file mappings, keeping the earliest mapped-group season for a shared physical file.</summary>
+    /// <param name="mappings">Candidate file mappings from every merged series.</param>
+    /// <param name="mappedGroup">Whether Shoko group mapping owns the season layout.</param>
+    /// <returns>The deduplicated mappings used by VFS and metadata.</returns>
+    public static List<FileMapping> DeduplicateMergedMappings(IEnumerable<FileMapping> mappings, bool mappedGroup)
+    {
+        var all = mappings?.ToList() ?? [];
+        return
+        [
+            .. SelectMergedMappingIndexes(all.Select(static mapping => (mapping.Video.LocalID, mapping.PartIndex, mapping.IsVariation, mapping.Coords.Season, mapping.Coords.Episode)).ToList(), mappedGroup)
+                .Select(index => all[index]),
+        ];
+    }
+
+    /// <summary>Selects the mapping indexes that survive merged-series deduplication.</summary>
+    /// <param name="mappings">Video ID, part, variation, season, and episode for each candidate mapping.</param>
+    /// <param name="mappedGroup">Whether Shoko group mapping owns the season layout.</param>
+    /// <returns>Indexes of the mappings that should be kept.</returns>
+    public static List<int> SelectMergedMappingIndexes(IReadOnlyList<(int VideoId, int? PartIndex, bool IsVariation, int Season, int Episode)> mappings, bool mappedGroup)
+    {
+        if (mappings == null || mappings.Count == 0)
+            return [];
+
+        if (mappedGroup)
+        {
+            return
+            [
+                .. mappings
+                    .Select(static (mapping, index) => (mapping, index))
+                    .GroupBy(static item => (item.mapping.VideoId, item.mapping.PartIndex, item.mapping.IsVariation))
+                    .Select(static group =>
+                    {
+                        var owner = GroupMappingHelper.SelectSharedFileOwner(group.Select(static item => (item.mapping.Season, item.mapping.Episode)));
+                        return owner is { } placement ? group.First(item => item.mapping.Season == placement.Season && item.mapping.Episode == placement.Episode).index : group.First().index;
+                    }),
+            ];
+        }
+
+        var seen = new HashSet<(int VideoId, int Season, int Episode, int? PartIndex, bool IsVariation)>();
+        var indexes = new List<int>();
+        for (int index = 0; index < mappings.Count; index++)
+        {
+            var mapping = mappings[index];
+            if (seen.Add((mapping.VideoId, mapping.Season, mapping.Episode, mapping.PartIndex, mapping.IsVariation)))
+                indexes.Add(index);
+        }
+        return indexes;
+    }
+
+    /// <summary>Returns the season numbers that currently have file mappings, omitting empty mapped seasons.</summary>
+    /// <param name="mappingSeasons">Season numbers taken from actual file mappings.</param>
+    /// <returns>Distinct season numbers in ascending order.</returns>
+    public static List<int> CollectPresentSeasons(IEnumerable<int>? mappingSeasons) => [.. (mappingSeasons ?? []).Distinct().OrderBy(static season => season)];
 
     /// <summary>Indicates whether an episode should be treated as hidden.</summary>
     /// <param name="episode">The episode to check.</param>
@@ -122,7 +187,10 @@ public static class MapHelper
     /// <summary>Indicates whether a series is considered a movie.</summary>
     /// <param name="series">The Shoko series to check.</param>
     /// <returns>True if the series is categorized as a movie.</returns>
-    public static bool IsMovie(IShokoSeries series) => EnforceTmdbNumbering ? series.GetLinkedMovies(MetadataSource.TMDB) is { Count: > 0 } : series.Type == AnimeType.Movie;
+    public static bool IsMovie(IShokoSeries series) =>
+        UseShokoGroupStructure && GroupMappingHelper.IsMappedSeriesId(series.LocalID) ? false
+        : EnforceTmdbNumbering ? series.GetLinkedMovies(MetadataSource.TMDB) is { Count: > 0 }
+        : series.Type == AnimeType.Movie;
 
     /// <summary>Resolves all unique active physical video files associated with a series, accounting for consolidated override groups and filtering out hidden entries.</summary>
     /// <param name="series">The primary series to resolve videos for.</param>
@@ -172,9 +240,11 @@ public static class MapHelper
 
         string? preferredOrderingId = shokoOrdering == null ? GetPreferredTmdbOrderingId(series) : null;
         Dictionary<MetadataGuid, (int Season, int Episode)>? tmdbOrderingLookup = null;
+        bool mappedGroupSeries = series is IShokoSeries shokoSeriesForGroup && GroupMappingHelper.IsMappedSeries(shokoSeriesForGroup, metadataService);
+        bool bypassTmdbNumbering = mappedGroupSeries;
 
         // If an alternate TMDB ordering is active, pre-index its placed episodes without touching episode.Orderings
-        if (shokoOrdering == null && EnforceTmdbNumbering)
+        if (shokoOrdering == null && EnforceTmdbNumbering && !bypassTmdbNumbering)
         {
             var tmdbSeries = (series as IShokoSeries)?.GetLinkedSeries(MetadataSource.TMDB)?.FirstOrDefault();
             if (tmdbSeries?.PreferredOrdering is { IsDefault: false } ordering && ordering.Series is { } orderedView)
@@ -189,7 +259,7 @@ public static class MapHelper
         foreach (var (episode, videos) in seriesEpisodes)
         {
             var coords = GetPlexCoordinates(episode, preferredOrderingId, tmdbOrderingLookup, metadataService, shokoOrderingLookup);
-            if (!Settings.Advanced.IncludeStandardCredits && coords.Season == PlexConstants.SeasonCredits)
+            if (!mappedGroupSeries && !Settings.Advanced.IncludeStandardCredits && coords.Season == PlexConstants.SeasonCredits)
                 continue;
             foreach (var video in videos)
             {
@@ -273,41 +343,45 @@ public static class MapHelper
             seasonsSet.Add(coords.Season);
         }
 
-        // Apply fallback rules for "Other" (Featurette) season coordinates, remapping them to Standard or Specials folders if those are empty
-        var (hasStandardSeason, hasSpecialsSeason) = (seasonsSet.Contains(PlexConstants.SeasonStandard), seasonsSet.Contains(PlexConstants.SeasonSpecials));
-
-        foreach (var key in videoCoords.Keys.ToList())
+        // Standalone extras fallbacks must not override a mapped group member's numbered season.
+        if (!mappedGroupSeries)
         {
-            var (coords, deduped) = videoCoords[key];
-            if (coords.Season == PlexConstants.SeasonOther)
+            // Apply fallback rules for "Other" (Featurette) season coordinates, remapping them to Standard or Specials folders if those are empty
+            var (hasStandardSeason, hasSpecialsSeason) = (seasonsSet.Contains(PlexConstants.SeasonStandard), seasonsSet.Contains(PlexConstants.SeasonSpecials));
+
+            foreach (var key in videoCoords.Keys.ToList())
             {
-                coords.Season =
-                    !hasStandardSeason ? PlexConstants.SeasonStandard
-                    : !hasSpecialsSeason ? PlexConstants.SeasonSpecials
-                    : coords.Season;
-                videoCoords[key] = (coords, deduped);
-            }
-        }
-
-        // Fallback for extra-only series: if no standard or special season exists, promote Credits, Trailers, or Parodies (in priority order) to Season 1 so Plex can index the series
-        if (!videoCoords.Values.Any(vid => vid.Coords.Season >= 0))
-        {
-            int? promoSeason =
-                videoCoords.Values.Any(vid => vid.Coords.Season == PlexConstants.SeasonCredits) ? PlexConstants.SeasonCredits
-                : videoCoords.Values.Any(vid => vid.Coords.Season == PlexConstants.SeasonTrailers) ? PlexConstants.SeasonTrailers
-                : videoCoords.Values.Any(vid => vid.Coords.Season == PlexConstants.SeasonParody) ? PlexConstants.SeasonParody
-                : null;
-
-            if (promoSeason.HasValue)
-                foreach (var key in videoCoords.Keys.ToList())
+                var (coords, deduped) = videoCoords[key];
+                if (coords.Season == PlexConstants.SeasonOther)
                 {
-                    var (coords, deduped) = videoCoords[key];
-                    if (coords.Season == promoSeason.Value)
-                    {
-                        coords.Season = PlexConstants.SeasonStandard;
-                        videoCoords[key] = (coords, deduped);
-                    }
+                    coords.Season =
+                        !hasStandardSeason ? PlexConstants.SeasonStandard
+                        : !hasSpecialsSeason ? PlexConstants.SeasonSpecials
+                        : coords.Season;
+                    videoCoords[key] = (coords, deduped);
                 }
+            }
+
+            // Fallback for extra-only series: if no standard or special season exists, promote Credits, Trailers, or Parodies (in priority order) to Season 1 so Plex can index the series
+            if (!videoCoords.Values.Any(vid => vid.Coords.Season >= 0))
+            {
+                int? promoSeason =
+                    videoCoords.Values.Any(vid => vid.Coords.Season == PlexConstants.SeasonCredits) ? PlexConstants.SeasonCredits
+                    : videoCoords.Values.Any(vid => vid.Coords.Season == PlexConstants.SeasonTrailers) ? PlexConstants.SeasonTrailers
+                    : videoCoords.Values.Any(vid => vid.Coords.Season == PlexConstants.SeasonParody) ? PlexConstants.SeasonParody
+                    : null;
+
+                if (promoSeason.HasValue)
+                    foreach (var key in videoCoords.Keys.ToList())
+                    {
+                        var (coords, deduped) = videoCoords[key];
+                        if (coords.Season == promoSeason.Value)
+                        {
+                            coords.Season = PlexConstants.SeasonStandard;
+                            videoCoords[key] = (coords, deduped);
+                        }
+                    }
+            }
         }
 
         // Group split-tagged files by resolved Plex coordinate and variation state so relation-linked episodes (e.g. O1/O2 -> S04E01) pair cleanly
@@ -344,7 +418,14 @@ public static class MapHelper
 
             // TMDB Episode metadata override for multi-part files
             IEpisode? tmdbEpisode = null;
-            if (shokoOrdering == null && allowPart && EnforceTmdbNumbering && firstEpisode is IShokoEpisode shokoEpisode && !OverrideHelper.HasCustomCoords(shokoEpisode, metadataService: metadataService))
+            if (
+                shokoOrdering == null
+                && allowPart
+                && EnforceTmdbNumbering
+                && !bypassTmdbNumbering
+                && firstEpisode is IShokoEpisode shokoEpisode
+                && !OverrideHelper.HasCustomCoords(shokoEpisode, metadataService: metadataService)
+            )
             {
                 if (!tmdbEpisodesCache.TryGetValue(shokoEpisode.LocalID, out var tmdbEpisodes))
                 {
@@ -459,7 +540,13 @@ public static class MapHelper
             episode is IShokoEpisode { Series: { AnidbAnimeID: > 0 } shokoSeries } && OverrideHelper.GetCustomCoords(shokoSeries.AnidbAnimeID, episode.Type, episode.EpisodeNumber, metadataService).HasValue
         );
 
-        if (!hasCustomOverride && !hasShokoOrdering && EnforceTmdbNumbering && episodeList.Select(episode => episode.Type).Distinct().Count() == 1)
+        if (
+            !hasCustomOverride
+            && !hasShokoOrdering
+            && EnforceTmdbNumbering
+            && episodeList.All(episode => !GroupMappingHelper.ShouldBypassTmdbNumbering(episode, metadataService))
+            && episodeList.Select(episode => episode.Type).Distinct().Count() == 1
+        )
         {
             var rawTmdbEpisodes = episodeList.OfType<IShokoEpisode>().SelectMany(shokoEpisode => shokoEpisode.GetLinkedEpisodes(MetadataSource.TMDB) ?? []).ToList();
             if (ResolveTmdbCoordinates(rawTmdbEpisodes, preferredOrderingId) is { } resolvedTmdbCoords)

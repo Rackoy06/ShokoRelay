@@ -1,14 +1,14 @@
 <!-- prettier-ignore-start -->
 
-![Shoko Relay Logo](https://raw.githubusercontent.com/natyusha/ShokoRelay/master/Assets/shoko-relay-logo-small.png "Shoko Relay")  
+![Shoko Relay Logo](https://raw.githubusercontent.com/Rackoy06/ShokoRelay/shoko-groups/Assets/shoko-relay-logo-small.png "Shoko Relay")<br>
 [![Discord](https://img.shields.io/discord/96234011612958720?logo=discord&logoColor=fff&label=Discord&color=5865F2 "Shoko Discord")](https://discord.gg/shokoanime)
 [![Shoko Docs](https://img.shields.io/badge/VitePress-Shoko_Docs-4E7CF5?logo=vitepress&logoColor=fff)](https://docs.shokoanime.com/)
-[![GitHub Latest](https://img.shields.io/github/v/tag/natyusha/ShokoRelay?label=Latest&logo=github&logoColor=fff)](https://github.com/natyusha/ShokoRelay/releases/latest)
+[![GitHub Latest](https://img.shields.io/github/v/tag/Rackoy06/ShokoRelay?label=Latest&logo=github&logoColor=fff)](https://github.com/Rackoy06/ShokoRelay/releases/latest)
 -
 
 <!-- prettier-ignore-end -->
 
-This is a plugin for [Shoko](https://shokoanime.com/) that acts as a [Custom Metadata Provider](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384) for Plex. It is a successor to the [ShokoRelay.bundle](https://github.com/natyusha/ShokoRelay.bundle) legacy agent/scanner and mirrors all of its functionality (including the automation scripts). Scanning is much faster and there are many new features included as well. Just like the old bundle this is intended to work with series of all types within a single "TV Shows" library but separate movie library support is included as well. All you need to get started is a populated [Shoko Server](https://shokoanime.com/downloads/shoko-server) (_version 6.0 or newer_) and [Plex Media Server](https://www.plex.tv/media-server-downloads/).
+This is a plugin for [Shoko](https://shokoanime.com/) that acts as a [Custom Metadata Provider](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384) for Plex. It is a successor to the [ShokoRelay.bundle](https://github.com/natyusha/ShokoRelay.bundle) legacy agent/scanner and mirrors all of its functionality (including the automation scripts). Scanning is much faster and there are many new features included as well. Just like the old bundle this is intended to work with series of all types within a single "TV Shows" library but separate movie library support is included as well. All you need to get started is a populated [Shoko Server](https://shokoanime.com/downloads/shoko-server) (_version 6.0.1_) and [Plex Media Server](https://www.plex.tv/media-server-downloads/). This build targets `Shoko.Abstractions` 6.0.1. Shoko Server 6.0.0 and 5.x are not supported. Later 6.0.x servers may load a 6.0.1 plugin, but that has not been verified for this release.
 
 Due to the lack of a custom scanner this plugin leverages a VFS (Virtual File System) to ensure that varied folder structures are supported. This means that your anime can be organised with whatever file or folder structure you want. There is one caveat though. A folder cannot contain more than one AniDB series at a time if you want it to fully support every single type of [local media asset](https://support.plex.tv/articles/200220717-local-media-assets-tv-shows/) (posters, theme songs, etc.). The VFS will be automatically updated when any file changes are detected by Shoko.
 
@@ -36,12 +36,16 @@ Installation can be completed via Shoko's WebUI (Recommended) or Manually. Both 
   - Open Shoko's WebUI and navigate to: **Settings > Plugin Management > Repositories**
   - Click **Add Repository** and configure the following:
     - Name: `Shoko Relay`
-    - Manifest URL: `https://raw.githubusercontent.com/natyusha/ShokoRelay/master/manifest.json`
+    - Manifest URL: `https://raw.githubusercontent.com/Rackoy06/ShokoRelay/metadata/manifest.json`
+  - If the original Shoko Relay repository is still enabled, disable or remove it. This fork uses the same plugin ID, so both repositories must not remain enabled together.
+  - The live Plugin Management manifest is published on the `metadata` branch. That branch must exist and contain a valid `manifest.json` before tagged releases can update it. A development checkout of `shoko-groups` keeps an empty `releases` stub and is not the install source.
+  - Plugin Management lists the authors as `natyusha, Rackoy`: natyusha is the original author, and Rackoy maintains this fork.
   - Go to **Settings > Plugin Management > Browse** and find "Shoko Relay"
   - Click **Install**
+  - To keep this fork updated automatically, enable **Automatically Upgrade Plugins** in Plugin Management. That setting is off by default.
 - ##### Manual
   - Navigate to Shoko Server's `plugins` directory and create a new subfolder called `ShokoRelay`
-  - Extract [the latest release](https://github.com/natyusha/ShokoRelay/releases/latest) into the `plugins/ShokoRelay` directory
+  - Extract [the latest release](https://github.com/Rackoy06/ShokoRelay/releases/latest) into the `plugins/ShokoRelay` directory
   - It may be necessary to create the `plugins` (all lowercase) folder in Shoko's root first
 - Restart Shoko Server after finishing either of the above installation methods
 
@@ -160,6 +164,7 @@ Enable the following options in Shoko to ensure that Plex has at least one sourc
 - Additionally it is highly recommended to set the following Advanced settings:
   - [x] Use season titles
   - [x] Use local assets
+    - Relay now exposes Plex-detectable local artwork names only when Plex cannot receive a usable remote image of that type. Preferred Shoko episode images are published even when **TMDB Thumbnails** is disabled. Unrecognized image names such as `cover.jpg` are left alone.
   - Collections: **Hide items which are in collections**
   - Seasons: **Hide for single-season series**
 
@@ -268,7 +273,7 @@ The button in the top right of the "Automation Controls" panel will run all thre
 - Manually configured Shoko group descriptions are used as the collection's summary when set, with a fallback to the primary series description (using the configured **Description Language**)
 - Collection content ratings default to the highest (most restrictive) content rating across the collection's contained series unless overridden by `<mpaa>` in a collection `.nfo`
 - Collection sort titles append the primary series alternate title when the collection is inheriting its name from the primary series to make it more easily searchable in Plex
-  - Configuring a sort title for a group in Shoko will override this behaviour and apply it as configured
+  - Shoko Server 6.0.1 does not expose manual sort titles through the plugin API, so Relay uses **Use Shoko Sort Titles** formatting or the display title
 - Any collections matching keywords defined under **Provider Settings > Advanced > Collection Exclusions** will be ignored and protected from removal or item unassignment
 - _Requires Plex authentication_
 
@@ -307,7 +312,7 @@ Applying a hyphenated suffix to artwork or theme files allows additional assets 
 
 ### Plex Image Sync
 
-- An optional Plex automation which syncs the following types of local metadata images back to Shoko and marks them as preferred:
+- An optional Plex automation which syncs the following types of local metadata images back to Shoko. By default an existing preferred Shoko image stays preferred, including a preferred image that Relay uploaded earlier, and a changed local file is uploaded only as a non-preferred alternative. Enable **Prefer Local Artwork On Image Sync** to deliberately replace the preferred image after the replacement has been uploaded:
   - Collection Posters in the configured **Collection Metadata Path**
   - Local posters from the VFS Root of a series (`poster.ext`, `folder.ext` or `show.ext`)
   - Local season posters from the VFS Root of a series (`Season##.ext` or `Season-Specials-Poster.ext`) for default TMDB seasons as well as custom Shoko and alternate TMDB orderings
@@ -425,6 +430,8 @@ Shoko Relay has full support for all of Plex's features which involve local meta
 > The VFS is created inside each of Shoko's managed folders: if they are configured as a "Destination", have no type set, or have not been excluded via **Managed Folder Exclusions**.
 > A subfolder named `!ShokoRelayVFS` will house it. By default (**VFS Generation Mode** set to **Automatic**), Shoko Relay creates hard links when Shoko Server runs on Windows and symbolic links on other platforms.\
 > _Do not manage anything inside the VFS folders manually._
+>
+> Relay records generated VFS links in a cache ledger together with the physical source path. Cleanup deletes a VFS entry only when a valid ownership record exists and a live check still shows that the current file is the recorded link. Location inside a VFS folder, a hard-link count, a matching inode, a `.ignore` marker, or the mere presence of a symbolic link is not treated as proof that Relay created the entry. Device and inode values are re-read at cleanup time, so a reboot or remount does not by itself authorise deletion. If a recorded path has been replaced by a different physical file, if ownership cannot be proven, or if a hard link or symbolic link is otherwise ambiguous, the file is left in place and the conflict is reported. Leftover unrecorded VFS links from older Relay versions must be removed manually.
 
 When building the VFS files are placed into folders which are named according to their Shoko SeriesID. Within those folders they will be split into subfolders depending on the type of episode. For regular episodes or specials this means placement into a `Season #` or `Specials` folder. Files placed into those folders are named with the following pattern: `S##E##(-dup#) [{ShokoFileID}]([variation])(-pt#.ext).ext` (the parts in parenthesis are conditional). Files with `-pt#` in their name will also have ` [{ShokoFileID}]` stripped to fully follow the format described in [Combining Episodes](#combining-episodes). To avoid conflicts any file which is a crossover episode will not trigger local metadata/subtitle linking.\
 _The ShokoFileID is unused by Plex and is there purely to help users visualise the file mappings._
@@ -480,6 +487,8 @@ The VFS will automatically update in the background when Shoko Relay detects any
 - **Series Deletion:** Series are removed from Shoko, pruning their orphaned VFS folders and stale blueprint entries
 - **TMDB Links & Ordering:** TMDB metadata cross-references are added, removed, or changed, or a linked TMDB series' preferred episode ordering changes
   - This only triggers when **TMDB Episode Numbering** or **Auto Merge TMDB Series** is enabled
+- **Shoko Groups:** Series are moved between groups, a group's main series or membership changes, or groups are recreated
+  - This only triggers when **Use Shoko Group Structure** is enabled
 
 Events are batched and debounced automatically, restoring AnimeThemes VFS links and invalidating cached metadata. Plex partial scans (if enabled) and metadata fixups will be triggered immediately unless `Defer VFS Creation` is enabled.
 
@@ -570,6 +579,27 @@ If you aren't happy with the default episode/season structure for a series, you 
 
 > [!NOTE]
 > If you select an alternate order for a series TMDB season posters will no longer be automatically added to Plex.
+
+### Shoko Groups as Plex Seasons
+
+Enable **Provider Settings > Advanced > Use Shoko Group Structure** to present each multi-series Shoko group as a single Plex TV show. Shoko's group membership and order are the source of truth. TMDB can still supply episode titles, descriptions, and thumbnails, but it does not decide which series share a show or which season number a series receives.
+
+- The group's **main series** remains the Plex show identity. A custom Shoko group title or overview is used for the show when one is set; otherwise the main series supplies the preferred Shoko title and description
+- A preferred image set on the Shoko group is used for the Plex show poster or backdrop when present; otherwise another usable Shoko group image is used, then the main series image, then TMDB only if Shoko has no usable image. Language settings are fallback only: a preferred Shoko title, overview, or image wins even when an older config put another language ahead of `SHOKO`
+- Show-level cast and crew stay with the main series. Shoko groups do not expose their own cast list, and merging every member would duplicate names and inflate metadata requests
+- Each series in the top-level group becomes one numbered season, in the order Shoko returns from `AllSeries` (air date, including nested groups), regardless of whether that series is a TV show, OVA, movie, special, or extra
+- Season numbers stay attached to each member even if that member temporarily has no files. Empty seasons are omitted from Plex until files appear, then the same season number is reused
+- Every file belonging to a group member is placed in that member's numbered season. Specials and extras are not moved to Season 0 or Plex extra folders
+- Season titles, descriptions, and posters come from the original Shoko series. Local `SeasonNN` artwork is stored on that member's Shoko season entity, not on the member series Primary image, so the series' own preferred poster stays intact
+- A custom Shoko group title is used for the mapped show even when **Collection Title Language** is not `SHOKO`. Collection language still applies only when the group has no custom title
+- TMDB is used only when Shoko has no usable description or image. `TmdbImageLanguage` does not override preferred Shoko images for grouped shows
+- Regular episodes keep their AniDB/Shoko episode numbers when those numbers are unique; specials and extras are numbered after them inside the same season
+- When this setting is enabled, a manual `anidb_vfs_overrides.csv` grouping or coordinate line that conflicts with a mapped Shoko group is ignored. The override file is left unchanged, and the conflict is reported in the dashboard validator and VFS logs
+- Changing group membership or the main series in Shoko rebuilds the affected VFS folders automatically. Nested group IDs are resolved to their top-level group before the rebuild
+- Incremental builds rebuild the primary show before removing obsolete secondary folders. If a primary rebuild fails, the previous secondary folders are left in place until a later successful run
+- A VFS rebuild is required after enabling or disabling the setting, followed by a Plex library scan and metadata refresh
+
+Single-series groups continue to appear as ordinary standalone shows.
 
 ### Combining Series & Custom Episode Mappings
 

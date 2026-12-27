@@ -1,3 +1,4 @@
+using Shoko.Abstractions.Metadata.Containers;
 using Shoko.Abstractions.Video;
 using Shoko.Abstractions.Video.Enums;
 
@@ -73,7 +74,9 @@ public partial class VfsBuilder
                     if (!isCrossover)
                     {
                         bool isPrimary = (mapping.PrimaryEpisode as IShokoEpisode)?.ShokoSeriesID == state.FolderId;
-                        LinkLocalMetadataForFile(state, sourceInfo.SourcePath, seriesPath, seasonPath, destinationFilePath, rootPath, sourceInfo.ImportRoot, "", seasonName, isPrimary);
+                        LinkLocalMetadataForFile(state, sourceInfo.SourcePath, seriesPath, seasonPath, destinationFilePath, rootPath, sourceInfo.ImportRoot, "", seasonName, isPrimary, mapping.PrimaryEpisode);
+                        if (mapping.PrimaryEpisode is IShokoEpisode mappedEpisode && GroupMappingHelper.TryGetSeasonNumber(mappedEpisode.Series, metadataService) is int mappedSeason)
+                            LinkGroupSeasonPoster(state, Path.GetDirectoryName(sourceInfo.SourcePath)!, seriesPath, mappedSeason, rootPath, mappedEpisode.Series);
                     }
                 }
             }
@@ -158,7 +161,19 @@ public partial class VfsBuilder
             if (TryCreateMappedVideoLink(state, sourceInfo.SourcePath, destinationFilePath, rootPath, $"Movie ❯ {folderName}", fileName))
             {
                 bool isPrimary = (mapping.PrimaryEpisode as IShokoEpisode)?.ShokoSeriesID == state.FolderId;
-                LinkLocalMetadataForFile(state, sourceInfo.SourcePath, moviePath, moviePath, destinationFilePath, rootPath, sourceInfo.ImportRoot, $"Movie ❯ {folderName}", $"Movie ❯ {folderName}", isPrimary);
+                LinkLocalMetadataForFile(
+                    state,
+                    sourceInfo.SourcePath,
+                    moviePath,
+                    moviePath,
+                    destinationFilePath,
+                    rootPath,
+                    sourceInfo.ImportRoot,
+                    $"Movie ❯ {folderName}",
+                    $"Movie ❯ {folderName}",
+                    isPrimary,
+                    mapping.PrimaryEpisode
+                );
             }
         }
 
@@ -188,7 +203,7 @@ public partial class VfsBuilder
                 {
                     string extraPath = Path.Combine(moviePath, extraSeason.Folder);
                     if (!state.Session.SettingsSnapshot.Advanced.DisableVfsGeneration)
-                        fileSystem.CreateDirectory(extraPath);
+                        VfsArtworkOwnership.CreateOwnedDirectory(moviePath, extraPath, fileSystem);
                     string destinationFilePath = Path.Combine(extraPath, fileName);
 
                     if (state.ExpectedFiles.Contains(destinationFilePath))
@@ -205,6 +220,7 @@ public partial class VfsBuilder
                         state.Planned++;
                         state.PerRootLinks[rootPath] = state.PerRootLinks.GetValueOrDefault(rootPath, 0) + 1;
                         state.ExpectedFiles.Add(destinationFilePath);
+                        VfsArtworkOwnership.Record(moviePath, destinationFilePath, sourceInfo.SourcePath, fileSystem);
                         state.OnLink?.Invoke(rootPath, $"Movie ❯ {folderName}", $"{extraSeason.Folder}/{fileName}", sourceInfo.SourcePath);
                     }
                 }
@@ -308,9 +324,13 @@ public partial class VfsBuilder
     {
         if (session.CreatedDirs.TryAdd(path, 0) && !session.SettingsSnapshot.Advanced.DisableVfsGeneration)
         {
-            fileSystem.CreateDirectory(path);
             if (isRoot)
+            {
+                fileSystem.CreateDirectory(path);
                 WriteIgnoreMarker(path);
+            }
+            else
+                VfsArtworkOwnership.CreateOwnedDirectory(path, path, fileSystem);
         }
     }
 
@@ -396,6 +416,7 @@ public partial class VfsBuilder
             state.Planned++;
             state.PerRootLinks[rootPath] = state.PerRootLinks.GetValueOrDefault(rootPath, 0) + 1;
             state.ExpectedFiles.Add(destinationFilePath);
+            VfsArtworkOwnership.Record(Path.GetDirectoryName(Path.GetDirectoryName(destinationFilePath)!)!, destinationFilePath, sourcePath, fileSystem);
             state.OnLink?.Invoke(rootPath, seasonLabel, fileName, sourcePath);
             return true;
         }
@@ -416,6 +437,7 @@ public partial class VfsBuilder
     /// <param name="seriesSeasonLabel">Blueprint season label for series-level metadata.</param>
     /// <param name="episodeSeasonLabel">Blueprint season label for episode-level sidecars.</param>
     /// <param name="isPrimary">Whether this file belongs to the primary series in the override group.</param>
+    /// <param name="episode">Optional episode used to decide whether local episode artwork should stay hidden.</param>
     private void LinkLocalMetadataForFile(
         SeriesBuildState state,
         string sourcePath,
@@ -426,7 +448,8 @@ public partial class VfsBuilder
         string physicalImportRoot,
         string seriesSeasonLabel,
         string episodeSeasonLabel,
-        bool isPrimary
+        bool isPrimary,
+        IEpisode? episode = null
     )
     {
         string sourceDir = Path.GetDirectoryName(sourcePath)!;
@@ -456,7 +479,14 @@ public partial class VfsBuilder
                 state.OnLink?.Invoke(importRoot, episodeSeasonLabel, name, source);
             },
             state.SkipCheck,
-            isHardLink => RecordLinkType(state, isHardLink)
+            isHardLink => RecordLinkType(state, isHardLink),
+            suppressEpisodeArtwork: episode is IShokoEpisode shokoEpisode
+                && MetadataPriority.CanPublishEpisodeThumb(
+                    shokoEpisode,
+                    (IWithImages?)shokoEpisode.GetLinkedEpisodes(MetadataSource.TMDB)?.FirstOrDefault() ?? shokoEpisode.GetLinkedMovies(MetadataSource.TMDB)?.FirstOrDefault(),
+                    Settings.TmdbThumbnails,
+                    Settings.TmdbImageLanguage
+                )
         );
     }
 
@@ -481,9 +511,135 @@ public partial class VfsBuilder
                     state.OnLink?.Invoke(importRoot, seriesSeasonLabel, name, source);
                 },
                 state.SkipCheck,
-                isHardLink => RecordLinkType(state, isHardLink)
+                isHardLink => RecordLinkType(state, isHardLink),
+                destinationName => ShouldExposeSeriesArtwork(state, destinationName)
             );
         state.PendingSeriesMetaDirs.Clear();
+    }
+
+    /// <summary>Links queued series-level artwork directories without relinking NFO files or theme music.</summary>
+    /// <param name="state">The active series build state.</param>
+    private void FlushSeriesArtworkLinks(SeriesBuildState state)
+    {
+        foreach (var (sourceDir, destinationSeriesDir, importRoot, seriesSeasonLabel, _) in state.PendingSeriesMetaDirs.OrderByDescending(item => item.IsPrimary))
+            assetLinker.LinkSeriesArtwork(
+                sourceDir,
+                destinationSeriesDir,
+                state.VideoBaseNames,
+                state.Session.MetadataFileCache,
+                ref state.Planned,
+                ref state.Created,
+                state.ExpectedFiles,
+                (name, source) =>
+                {
+                    state.SidecarLinks++;
+                    state.PerRootLinks[importRoot] = state.PerRootLinks.GetValueOrDefault(importRoot, 0) + 1;
+                    state.ExpectedFiles.Add(Path.Combine(destinationSeriesDir, name));
+                    state.OnLink?.Invoke(importRoot, seriesSeasonLabel, name, source);
+                },
+                destinationName => ShouldExposeSeriesArtwork(state, destinationName)
+            );
+        state.PendingSeriesMetaDirs.Clear();
+    }
+
+    /// <summary>Links a member series poster into the combined VFS show folder as a Plex season poster.</summary>
+    /// <param name="state">The active series build state.</param>
+    /// <param name="sourceDir">Physical directory that may contain local poster files.</param>
+    /// <param name="destinationSeriesDir">Combined VFS show directory.</param>
+    /// <param name="seasonNumber">Mapped Plex season number.</param>
+    /// <param name="importRoot">VFS root used for blueprint callbacks.</param>
+    /// <param name="memberSeries">Optional mapped member series used to decide whether a remote season poster already exists.</param>
+    private void LinkGroupSeasonPoster(SeriesBuildState state, string sourceDir, string destinationSeriesDir, int seasonNumber, string importRoot, IShokoSeries? memberSeries = null)
+    {
+        if (seasonNumber <= 0 || string.IsNullOrWhiteSpace(sourceDir))
+            return;
+        if (HasUsableSeasonPoster(memberSeries))
+            return;
+
+        string[] posterNames = ["poster", "folder", "show"];
+        var candidates = state
+            .Session.MetadataFileCache.GetOrAdd(sourceDir, dir => new Lazy<string[]>(() =>
+                [.. fileSystem.GetFilePaths(dir).Where(file => PlexConstants.LocalMediaAssets.Artwork.ContainsKey(Path.GetExtension(file)))]
+            ))
+            .Value;
+        foreach (string posterName in posterNames)
+        {
+            string? sourceFile = candidates.FirstOrDefault(file => Path.GetFileNameWithoutExtension(file).Equals(posterName, StringComparison.OrdinalIgnoreCase));
+            if (sourceFile == null)
+                continue;
+
+            string destinationName = $"Season{seasonNumber:00}{Path.GetExtension(sourceFile)}";
+            string destinationPath = Path.Combine(destinationSeriesDir, destinationName);
+            if (state.ExpectedFiles.Contains(destinationPath))
+                return;
+
+            if (VfsShared.TryCreateLink(sourceFile, destinationPath, logger, fileSystem, skipExistenceCheck: state.SkipCheck, onLinkCreated: isHardLink => RecordLinkType(state, isHardLink)))
+            {
+                state.Planned++;
+                state.Created++;
+                state.SidecarLinks++;
+                state.PerRootLinks[importRoot] = state.PerRootLinks.GetValueOrDefault(importRoot, 0) + 1;
+                state.ExpectedFiles.Add(destinationPath);
+                VfsArtworkOwnership.Record(destinationSeriesDir, destinationPath, sourceFile, fileSystem);
+                state.OnLink?.Invoke(importRoot, "", destinationName, sourceFile);
+            }
+            return;
+        }
+    }
+
+    /// <summary>Returns whether a series-level local artwork file may be linked into the Plex-scanned VFS folder.</summary>
+    /// <param name="state">The active series build state.</param>
+    /// <param name="destinationName">The VFS destination file name.</param>
+    /// <returns><c>true</c> when the file is not Plex-detectable artwork, or when no usable remote image of that type exists.</returns>
+    private bool ShouldExposeSeriesArtwork(SeriesBuildState state, string destinationName)
+    {
+        var kind = LocalArtworkPolicy.Classify(destinationName, state.VideoBaseNames);
+        if (kind == LocalArtworkPolicy.ArtworkKind.NotArtwork)
+            return true;
+
+        var mappedGroup = GroupMappingHelper.TryGetMappedGroup(state.Series, metadataService);
+        if (kind == LocalArtworkPolicy.ArtworkKind.SeasonPoster)
+            return !HasUsableSeasonPosterForName(state, destinationName);
+
+        if (LocalArtworkPolicy.ToImageType(kind) is not { } imageType)
+            return true;
+        bool hasRemote =
+            MetadataPriority.HasUsableRemoteImage(mappedGroup, imageType)
+            || MetadataPriority.HasUsableRemoteImage(state.Series, imageType)
+            || MetadataPriority.HasUsableRemoteImage(state.Series.GetLinkedMovies(MetadataSource.TMDB)?.FirstOrDefault(), imageType);
+        return LocalArtworkPolicy.ShouldExpose(kind, hasRemote);
+    }
+
+    /// <summary>Returns whether a mapped member or ordinary season already has a usable remote poster.</summary>
+    /// <param name="memberSeries">The mapped member series, if any.</param>
+    /// <returns><c>true</c> when local season artwork must stay hidden.</returns>
+    private static bool HasUsableSeasonPoster(IShokoSeries? memberSeries)
+    {
+        if (memberSeries == null)
+            return false;
+
+        var mappedSeason = ImageSyncPolicy.ResolveMappedMemberSeason(memberSeries);
+        return MetadataPriority.HasUsableRemoteImage(mappedSeason, ImageEntityType.Primary) || MetadataPriority.HasUsableRemoteImage(memberSeries, ImageEntityType.Primary);
+    }
+
+    /// <summary>Returns whether the season represented by a local season-poster name already has a usable remote poster.</summary>
+    /// <param name="state">The active series build state.</param>
+    /// <param name="destinationName">The season poster file name.</param>
+    /// <returns><c>true</c> when local season artwork must stay hidden.</returns>
+    private bool HasUsableSeasonPosterForName(SeriesBuildState state, string destinationName)
+    {
+        string baseName = Path.GetFileNameWithoutExtension(destinationName);
+        int seasonNumber = baseName.Equals("Season-Specials-Poster", StringComparison.OrdinalIgnoreCase) || baseName.Equals("Specials", StringComparison.OrdinalIgnoreCase) ? 0 : -1;
+        if (seasonNumber < 0 && baseName.StartsWith("Season", StringComparison.OrdinalIgnoreCase) && int.TryParse(baseName["Season".Length..], out int parsed))
+            seasonNumber = parsed;
+
+        if (seasonNumber >= 0 && GroupMappingHelper.TryGetSeriesForSeason(state.Series, seasonNumber == 0 ? 1 : seasonNumber, metadataService) is { } mappedMember && seasonNumber > 0)
+            return HasUsableSeasonPoster(mappedMember);
+
+        var season = state.Series.Seasons?.FirstOrDefault(item => item.SeasonNumber == seasonNumber)
+            ?? state.Series.PreferredOrdering?.Seasons?.FirstOrDefault(item => item.SeasonNumber == seasonNumber)
+            ?? state.Series.GetLinkedSeasons(MetadataSource.TMDB)?.FirstOrDefault(item => item.SeasonNumber == seasonNumber);
+        return MetadataPriority.HasUsableRemoteImage(season, ImageEntityType.Primary);
     }
 
     /// <summary>Increments the hardlink or symlink counter on <paramref name="state"/> based on the created link type.</summary>

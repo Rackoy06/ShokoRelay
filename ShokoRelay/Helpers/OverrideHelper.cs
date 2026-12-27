@@ -116,6 +116,7 @@ public static class OverrideHelper
         s_groups = newGroups;
         s_coordOverrides = newCoordOverrides;
         s_tmdbGroups.Clear();
+        GroupMappingHelper.Reload();
     }
 
     /// <summary>Validates raw <c>anidb_vfs_overrides.csv</c> content for dead syntax/characters and missing AniDB series in Shoko.</summary>
@@ -277,9 +278,171 @@ public static class OverrideHelper
                             : $"Line {lineNumber}: AniDB ID {anidbId} was not found in Shoko."
                     );
             }
+
+            if (UseShokoGroupStructure)
+            {
+                foreach (string warning in CollectMappedGroupOverrideWarnings(lineNumber, lineIds, hasCoordinates, metadataService))
+                    warnings.Add(warning);
+            }
         }
 
         return (errors, warnings);
+    }
+
+    /// <summary>Returns active warnings for loaded manual overrides that conflict with mapped Shoko groups.</summary>
+    /// <param name="metadataService">Metadata service used to resolve override and group membership.</param>
+    /// <returns>Conflict warnings for the currently loaded override file.</returns>
+    public static List<string> GetActiveGroupConflictWarnings(IMetadataService metadataService)
+    {
+        EnsureLoaded();
+        var warnings = new List<string>();
+        if (!UseShokoGroupStructure || metadataService == null)
+            return warnings;
+
+        var seenPrimaries = new HashSet<int>();
+        foreach (var manualGroup in s_groups.Values)
+        {
+            if (manualGroup.Count < 2 || !seenPrimaries.Add(manualGroup[0]))
+                continue;
+
+            foreach (string warning in CollectMappedGroupOverrideWarnings(null, manualGroup, manualGroup.Any(s_coordOverrides.ContainsKey), metadataService))
+                warnings.Add(warning);
+        }
+
+        foreach (int anidbId in s_coordOverrides.Keys)
+            if (!s_groups.ContainsKey(anidbId) && metadataService.GetShokoSeriesByAnidbID(anidbId) is { } mappedSeries && GroupMappingHelper.IsMappedSeries(mappedSeries, metadataService))
+                warnings.Add($"Coordinate overrides for AniDB ID {anidbId} are ignored while Use Shoko Group Structure maps that series as a group season.");
+
+        return warnings;
+    }
+
+    /// <summary>Collects independent grouping and coordinate warnings for one override line.</summary>
+    /// <param name="lineNumber">The CSV line number, or <c>null</c> for already-loaded overrides.</param>
+    /// <param name="lineAnidbIds">AniDB IDs on the line, primary first.</param>
+    /// <param name="hasCoordinates">Whether the line also contains coordinate rules.</param>
+    /// <param name="metadataService">Metadata service used to resolve series and mapped groups.</param>
+    /// <returns>Warnings for grouping conflicts, ignored coordinates, and incomplete ID resolution.</returns>
+    public static List<string> CollectMappedGroupOverrideWarnings(int? lineNumber, IReadOnlyList<int> lineAnidbIds, bool hasCoordinates, IMetadataService metadataService)
+    {
+        var warnings = new List<string>();
+        if (!UseShokoGroupStructure || metadataService == null || lineAnidbIds == null || lineAnidbIds.Count == 0)
+            return warnings;
+
+        var resolvedSeries = new List<(int AnidbId, int LocalId)>();
+        var unresolvedIds = new List<int>();
+        foreach (int anidbId in lineAnidbIds)
+        {
+            if (metadataService.GetShokoSeriesByAnidbID(anidbId) is { } series)
+                resolvedSeries.Add((series.AnidbAnimeID, series.LocalID));
+            else
+                unresolvedIds.Add(anidbId);
+        }
+
+        return CollectMappedGroupOverrideWarningsFromResolved(
+            lineNumber,
+            lineAnidbIds,
+            resolvedSeries,
+            unresolvedIds,
+            hasCoordinates,
+            localId => GroupMappingHelper.TryGetGroup(localId, metadataService),
+            localId => GroupMappingHelper.TryGetPrimary(localId, metadataService),
+            localId => GroupMappingHelper.IsMappedSeriesId(localId) || (metadataService.GetShokoSeriesByID(localId) is { } series && GroupMappingHelper.IsMappedSeries(series, metadataService))
+        );
+    }
+
+    /// <summary>Collects grouping and coordinate warnings from already resolved override IDs.</summary>
+    /// <param name="lineNumber">The CSV line number, or <c>null</c> for already-loaded overrides.</param>
+    /// <param name="lineAnidbIds">AniDB IDs on the line, primary first.</param>
+    /// <param name="resolvedSeries">Successfully resolved AniDB and Shoko series IDs.</param>
+    /// <param name="unresolvedAnidbIds">AniDB IDs that could not be resolved.</param>
+    /// <param name="hasCoordinates">Whether the line also contains coordinate rules.</param>
+    /// <param name="getMappedMembers">Lookup for mapped group member Shoko IDs.</param>
+    /// <param name="getMappedPrimary">Lookup for the mapped group primary Shoko ID.</param>
+    /// <param name="isMappedSeries">Lookup for whether a Shoko series ID is mapped.</param>
+    /// <returns>Warnings for grouping conflicts, ignored coordinates, and incomplete ID resolution.</returns>
+    public static List<string> CollectMappedGroupOverrideWarningsFromResolved(
+        int? lineNumber,
+        IReadOnlyList<int> lineAnidbIds,
+        IReadOnlyList<(int AnidbId, int LocalId)> resolvedSeries,
+        IReadOnlyList<int> unresolvedAnidbIds,
+        bool hasCoordinates,
+        Func<int, IReadOnlyList<int>?> getMappedMembers,
+        Func<int, int?> getMappedPrimary,
+        Func<int, bool> isMappedSeries
+    )
+    {
+        var warnings = new List<string>();
+        string prefix = lineNumber is int number ? $"Line {number}: " : "";
+
+        if (unresolvedAnidbIds.Count > 0)
+            warnings.Add($"{prefix}Validation was incomplete because AniDB ID(s) {string.Join(", ", unresolvedAnidbIds)} could not be resolved in Shoko.");
+
+        if (lineAnidbIds.Count >= 2 && resolvedSeries.Count > 0)
+        {
+            foreach (var series in resolvedSeries)
+            {
+                if (getMappedMembers(series.LocalId) is not { Count: > 1 } mappedMembers)
+                    continue;
+                if (getMappedPrimary(series.LocalId) is not int groupPrimaryId)
+                    continue;
+
+                var overrideIds = resolvedSeries.Select(static item => item.LocalId).ToList();
+                if (!GroupMappingHelper.ManualOverrideConflictsWithGroup(overrideIds, overrideIds[0], mappedMembers, groupPrimaryId))
+                    continue;
+
+                warnings.Add(
+                    $"{prefix}Manual VFS override AniDB [{string.Join(", ", resolvedSeries.Select(static item => item.AnidbId))}] / Shoko [{string.Join(", ", overrideIds)}] conflicts with mapped Shoko group {groupPrimaryId} members [{string.Join(", ", mappedMembers)}]; the Shoko group mapping was kept."
+                );
+                break;
+            }
+        }
+
+        if (hasCoordinates)
+            foreach (var mappedSeries in resolvedSeries.Where(series => isMappedSeries(series.LocalId)))
+                warnings.Add(
+                    $"{prefix}Coordinate overrides for AniDB ID {mappedSeries.AnidbId} (Shoko series {mappedSeries.LocalId}) are ignored while Use Shoko Group Structure maps that series as a group season."
+                );
+
+        return warnings;
+    }
+
+    /// <summary>Returns whether a loaded manual grouping override conflicts with a mapped Shoko group.</summary>
+    /// <param name="manualAnidbIds">AniDB IDs from the override line, primary first.</param>
+    /// <param name="metadataService">Metadata service used to resolve series and groups.</param>
+    /// <returns><c>true</c> when the override should be ignored in favour of the Shoko group.</returns>
+    private static bool ManualGroupConflictsWithMappedShokoGroup(IReadOnlyList<int> manualAnidbIds, IMetadataService? metadataService)
+    {
+        if (!UseShokoGroupStructure || metadataService == null || manualAnidbIds == null || manualAnidbIds.Count < 2)
+            return false;
+
+        var overrideSeries = manualAnidbIds.Select(metadataService.GetShokoSeriesByAnidbID).OfType<IShokoSeries>().ToList();
+        return TryDescribeMappedGroupConflict(overrideSeries, metadataService) != null;
+    }
+
+    /// <summary>Describes a conflict between resolved override series and a mapped Shoko group.</summary>
+    /// <param name="overrideSeries">Resolved override series, primary first.</param>
+    /// <param name="metadataService">Metadata service used to resolve mapped groups.</param>
+    /// <returns>A warning message, or <c>null</c> when no conflict exists.</returns>
+    private static string? TryDescribeMappedGroupConflict(IReadOnlyList<IShokoSeries> overrideSeries, IMetadataService metadataService)
+    {
+        if (overrideSeries.Count == 0)
+            return null;
+
+        foreach (var series in overrideSeries)
+        {
+            if (GroupMappingHelper.TryGetGroup(series.LocalID, metadataService) is not { Count: > 1 } mappedMembers)
+                continue;
+            if (GroupMappingHelper.TryGetPrimary(series.LocalID, metadataService) is not int groupPrimaryId)
+                continue;
+
+            var overrideIds = overrideSeries.Select(static item => item.LocalID).ToList();
+            if (!GroupMappingHelper.ManualOverrideConflictsWithGroup(overrideIds, overrideIds[0], mappedMembers, groupPrimaryId))
+                continue;
+
+            return $"Manual VFS override AniDB [{string.Join(", ", overrideSeries.Select(static item => item.AnidbAnimeID))}] / Shoko [{string.Join(", ", overrideIds)}] conflicts with mapped Shoko group {groupPrimaryId} members [{string.Join(", ", mappedMembers)}]; the Shoko group mapping was kept.";
+        }
+
+        return null;
     }
 
     /// <summary>Parses an AniDB ID and optional custom coordinate rules from an override token.</summary>
@@ -341,41 +504,43 @@ public static class OverrideHelper
     {
         EnsureLoaded();
 
-        if (!EnforceTmdbNumbering)
-            return shokoSeriesId;
-
         var series = metadataService?.GetShokoSeriesByID(shokoSeriesId);
         int animeId = series?.AnidbAnimeID ?? anidbAnimeId ?? 0;
-        if (animeId <= 0)
-            return shokoSeriesId;
 
-        // 1. Manual override takes precedence (abort entire line if primary series is not in Shoko)
-        if (s_groups.TryGetValue(animeId, out var manualGroup) && manualGroup.Count > 0)
-            return metadataService?.GetShokoSeriesByAnidbID(manualGroup[0])?.LocalID ?? shokoSeriesId;
+        int? manualPrimaryId = null;
+        bool manualConflicts = false;
+        if (EnforceTmdbNumbering && animeId > 0 && s_groups.TryGetValue(animeId, out var manualGroup) && manualGroup.Count > 0)
+        {
+            manualConflicts = ManualGroupConflictsWithMappedShokoGroup(manualGroup, metadataService);
+            if (!manualConflicts)
+                manualPrimaryId = metadataService?.GetShokoSeriesByAnidbID(manualGroup[0])?.LocalID ?? shokoSeriesId;
+        }
 
-        // 2. Auto TMDB Merge fast-path
-        if (Settings.Advanced.MergeTmdbSeries)
+        int? mappedGroupPrimaryId = metadataService != null ? GroupMappingHelper.TryGetPrimary(shokoSeriesId, metadataService) : null;
+        int? tmdbPrimaryId = null;
+        if (manualPrimaryId == null && mappedGroupPrimaryId == null && EnforceTmdbNumbering && animeId > 0 && Settings.Advanced.MergeTmdbSeries)
         {
             if (series?.GetLinkedSeries(MetadataSource.TMDB)?.FirstOrDefault() is { } tmdbSeries && !string.IsNullOrWhiteSpace(tmdbSeries.ID.ID))
             {
                 if (s_tmdbGroups.TryGetValue(tmdbSeries.ID.ID, out var linkedCachedGroup) && linkedCachedGroup.Count > 0)
                 {
                     if (metadataService!.GetShokoSeriesByAnidbID(linkedCachedGroup[0]) is { } cachedPrimary)
-                        return cachedPrimary.LocalID;
-                    s_tmdbGroups.TryRemove(tmdbSeries.ID.ID, out _);
+                        tmdbPrimaryId = cachedPrimary.LocalID;
+                    else
+                        s_tmdbGroups.TryRemove(tmdbSeries.ID.ID, out _);
                 }
 
-                // Cache miss - resolve JIT via GetGroup
-                var group = GetGroup(shokoSeriesId, metadataService!);
-                return group.Count > 0 ? group[0] : shokoSeriesId;
+                if (tmdbPrimaryId == null)
+                {
+                    var group = GetGroup(shokoSeriesId, metadataService!);
+                    tmdbPrimaryId = group.Count > 0 ? group[0] : shokoSeriesId;
+                }
             }
-
-            // Fallback when the series row has already been removed from Shoko's database
-            if (s_tmdbGroups.Values.FirstOrDefault(group => group.Contains(animeId)) is { Count: > 0 } cachedGroup)
-                return metadataService?.GetShokoSeriesByAnidbID(cachedGroup[0])?.LocalID ?? shokoSeriesId;
+            else if (s_tmdbGroups.Values.FirstOrDefault(group => group.Contains(animeId)) is { Count: > 0 } cachedGroup)
+                tmdbPrimaryId = metadataService?.GetShokoSeriesByAnidbID(cachedGroup[0])?.LocalID ?? shokoSeriesId;
         }
 
-        return shokoSeriesId;
+        return ChoosePrimarySeriesId(shokoSeriesId, MergeSeriesForVfs, EnforceTmdbNumbering, manualPrimaryId, manualConflicts, mappedGroupPrimaryId, tmdbPrimaryId);
     }
 
     /// <summary>Retrieve the full group of series IDs associated with the specified series ID.</summary>
@@ -386,16 +551,26 @@ public static class OverrideHelper
     {
         EnsureLoaded();
 
-        if (metadataService?.GetShokoSeriesByID(shokoSeriesId) is not { AnidbAnimeID: > 0 } series || !EnforceTmdbNumbering)
+        if (metadataService?.GetShokoSeriesByID(shokoSeriesId) is not { } series || !MergeSeriesForVfs)
             return [shokoSeriesId];
 
-        // 1. Manual override takes precedence; abort the entire override line if its primary series is missing from Shoko
-        if (s_groups.TryGetValue(series.AnidbAnimeID, out var manualGroup) && manualGroup.Count > 0)
-            return metadataService.GetShokoSeriesByAnidbID(manualGroup[0]) is null
-                ? [shokoSeriesId]
-                : [.. manualGroup.Select(metadataService.GetShokoSeriesByAnidbID).OfType<IShokoSeries>().Select(static shokoSeries => shokoSeries.LocalID)];
+        // 1. Manual override takes precedence unless it conflicts with an enabled Shoko group mapping
+        if (EnforceTmdbNumbering && series.AnidbAnimeID > 0 && s_groups.TryGetValue(series.AnidbAnimeID, out var manualGroup) && manualGroup.Count > 0)
+        {
+            if (!ManualGroupConflictsWithMappedShokoGroup(manualGroup, metadataService))
+                return metadataService.GetShokoSeriesByAnidbID(manualGroup[0]) is null
+                    ? [shokoSeriesId]
+                    : [.. manualGroup.Select(metadataService.GetShokoSeriesByAnidbID).OfType<IShokoSeries>().Select(static shokoSeries => shokoSeries.LocalID)];
+        }
 
-        // 2. Auto TMDB Merge Just-In-Time Resolution
+        // 2. Shoko group mapping takes precedence over TMDB auto-merge
+        if (GroupMappingHelper.TryGetGroup(shokoSeriesId, metadataService) is { Count: > 0 } shokoGroup)
+            return shokoGroup;
+
+        if (!EnforceTmdbNumbering || series.AnidbAnimeID <= 0)
+            return [shokoSeriesId];
+
+        // 3. Auto TMDB Merge Just-In-Time Resolution
         if (Settings.Advanced.MergeTmdbSeries && series.GetLinkedSeries(MetadataSource.TMDB)?.FirstOrDefault() is { } tmdbSeries && !string.IsNullOrWhiteSpace(tmdbSeries.ID.ID))
         {
             string tmdbIdText = tmdbSeries.ID.ID;
@@ -451,6 +626,10 @@ public static class OverrideHelper
                     if (metadataService.GetShokoSeriesByAnidbID(memberAnidbId) is { } memberSeries)
                         results.Add(memberSeries.LocalID);
 
+        if (metadataService.GetShokoSeriesByAnidbID(anidbAnimeId) is { } shokoSeries)
+            foreach (int mappedId in GroupMappingHelper.GetCachedGroupIds(shokoSeries.LocalID, metadataService))
+                results.Add(mappedId);
+
         return [.. results];
     }
 
@@ -466,12 +645,49 @@ public static class OverrideHelper
         if (metadataService != null && s_groups.TryGetValue(anidbAnimeId, out var manualGroup) && manualGroup.Count > 0 && metadataService.GetShokoSeriesByAnidbID(manualGroup[0]) is null)
             return null;
 
+        // Mapped Shoko groups own season layout; ignore coordinate overrides that would move those episodes.
+        if (
+            ShouldIgnoreMappedGroupCoordinates(
+                UseShokoGroupStructure,
+                metadataService?.GetShokoSeriesByAnidbID(anidbAnimeId) is { } mappedSeries && GroupMappingHelper.IsMappedSeries(mappedSeries, metadataService)
+            )
+        )
+            return null;
+
         if (s_coordOverrides.TryGetValue(anidbAnimeId, out var rules))
             foreach (var rule in rules)
                 if (rule.Type == type && episodeNumber >= rule.StartEp && episodeNumber <= rule.EndEp)
                     return (rule.TargetSeason, rule.TargetEpisodeStart + (episodeNumber - rule.StartEp));
 
         return null;
+    }
+
+    /// <summary>Returns whether coordinate overrides must be ignored because Shoko group mapping owns the series layout.</summary>
+    /// <param name="groupsEnabled">Whether Shoko group mapping is enabled.</param>
+    /// <param name="isMappedSeries">Whether the series is present in the successful mapping cache.</param>
+    /// <returns><c>true</c> when coordinate overrides should be ignored.</returns>
+    public static bool ShouldIgnoreMappedGroupCoordinates(bool groupsEnabled, bool isMappedSeries) => groupsEnabled && isMappedSeries;
+
+    /// <summary>Chooses the primary series ID from manual, Shoko-group, and TMDB mapping inputs.</summary>
+    /// <param name="shokoSeriesId">The original Shoko series ID.</param>
+    /// <param name="mergeSeries">Whether any series consolidation is enabled.</param>
+    /// <param name="enforceTmdbNumbering">Whether manual overrides and TMDB merges may apply.</param>
+    /// <param name="manualPrimaryId">The resolved manual-override primary, if the override applies.</param>
+    /// <param name="manualConflicts">Whether the manual override conflicts with a mapped Shoko group.</param>
+    /// <param name="mappedGroupPrimaryId">The mapped Shoko group primary, if the series is mapped.</param>
+    /// <param name="tmdbPrimaryId">The TMDB auto-merge primary, if one exists.</param>
+    /// <returns>The primary series ID that production grouping should use.</returns>
+    public static int ChoosePrimarySeriesId(int shokoSeriesId, bool mergeSeries, bool enforceTmdbNumbering, int? manualPrimaryId, bool manualConflicts, int? mappedGroupPrimaryId, int? tmdbPrimaryId)
+    {
+        if (!mergeSeries)
+            return shokoSeriesId;
+        if (enforceTmdbNumbering && manualPrimaryId is int manualId && !manualConflicts)
+            return manualId;
+        if (mappedGroupPrimaryId is int groupPrimaryId)
+            return groupPrimaryId;
+        if (enforceTmdbNumbering && tmdbPrimaryId is int tmdbId)
+            return tmdbId;
+        return shokoSeriesId;
     }
 
     /// <summary>Determines whether the specified episode has explicit custom coordinate overrides configured.</summary>

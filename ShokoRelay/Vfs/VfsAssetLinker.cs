@@ -46,6 +46,7 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
     /// <param name="onLink">Optional callback to record the created link for the VFS Browser blueprint.</param>
     /// <param name="skipExistenceCheck">If true, bypasses the filesystem check and writes the link directly.</param>
     /// <param name="onLinkCreated">Optional callback invoked with <c>true</c> for a hard link or <c>false</c> for a symbolic link when a link is created or verified.</param>
+    /// <param name="shouldExposeArtwork">Optional predicate that decides whether a Plex-detectable artwork file may be linked.</param>
     public void LinkSeriesMetadata(
         string sourceDir,
         string destinationDir,
@@ -56,7 +57,8 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
         HashSet<string>? expectedFiles = null,
         Action<string, string?>? onLink = null,
         bool skipExistenceCheck = false,
-        Action<bool>? onLinkCreated = null
+        Action<bool>? onLinkCreated = null,
+        Func<string, bool>? shouldExposeArtwork = null
     )
     {
         if (string.IsNullOrWhiteSpace(sourceDir) || !fileSystem.DirectoryExists(sourceDir))
@@ -69,6 +71,8 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
             if (videoBaseNames.Contains(baseName))
                 continue;
             string destinationName = baseName.Equals("Specials", StringComparison.OrdinalIgnoreCase) ? "Season-Specials-Poster" + Path.GetExtension(name) : name;
+            if (shouldExposeArtwork != null && !shouldExposeArtwork(destinationName) && !shouldExposeArtwork(name))
+                continue;
             string destinationPath = Path.Combine(destinationDir, destinationName);
             if (expectedFiles?.Contains(destinationPath) == true)
                 continue;
@@ -77,7 +81,64 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
                 planned++;
                 created++;
                 onLink?.Invoke(destinationName, file);
+                VfsArtworkOwnership.Record(destinationDir, destinationPath, file, fileSystem);
             }
+        }
+    }
+
+    /// <summary>Links only series-level artwork, leaving NFO files and theme music unchanged.</summary>
+    /// <param name="sourceDir">The physical directory containing the assets.</param>
+    /// <param name="destinationDir">The target VFS series directory.</param>
+    /// <param name="videoBaseNames">A set of base names for video files to exclude from series-level linking.</param>
+    /// <param name="cache">Build-session cache for directory enumeration results.</param>
+    /// <param name="planned">Reference to the planned links counter.</param>
+    /// <param name="created">Reference to the successful links created counter.</param>
+    /// <param name="expectedFiles">Optional set of VFS destination paths already claimed for this build.</param>
+    /// <param name="onLink">Optional callback to record the created link for the VFS Browser blueprint.</param>
+    /// <param name="shouldExposeArtwork">Optional predicate that decides whether a Plex-detectable artwork file may be linked.</param>
+    public void LinkSeriesArtwork(
+        string sourceDir,
+        string destinationDir,
+        HashSet<string> videoBaseNames,
+        ConcurrentDictionary<string, Lazy<string[]>> cache,
+        ref int planned,
+        ref int created,
+        HashSet<string>? expectedFiles = null,
+        Action<string, string?>? onLink = null,
+        Func<string, bool>? shouldExposeArtwork = null
+    )
+    {
+        if (string.IsNullOrWhiteSpace(sourceDir) || !fileSystem.DirectoryExists(sourceDir))
+            return;
+
+        var candidates = cache
+            .GetOrAdd(sourceDir + "\0artwork", dir => new Lazy<string[]>(() =>
+                [.. fileSystem.GetFilePaths(sourceDir).Where(file => PlexConstants.LocalMediaAssets.Artwork.ContainsKey(Path.GetExtension(file)))]
+            ))
+            .Value;
+        foreach (var file in candidates)
+        {
+            string name = Path.GetFileName(file);
+            string baseName = Path.GetFileNameWithoutExtension(name);
+            if (videoBaseNames.Contains(baseName))
+                continue;
+            if (LocalArtworkPolicy.Classify(name, videoBaseNames) == LocalArtworkPolicy.ArtworkKind.NotArtwork)
+                continue;
+
+            string destinationName = baseName.Equals("Specials", StringComparison.OrdinalIgnoreCase) ? "Season-Specials-Poster" + Path.GetExtension(name) : name;
+            if (shouldExposeArtwork != null && !shouldExposeArtwork(destinationName) && !shouldExposeArtwork(name))
+                continue;
+
+            string destinationPath = Path.Combine(destinationDir, destinationName);
+            if (expectedFiles?.Contains(destinationPath) == true)
+                continue;
+            if (!VfsShared.TryCreateLink(file, destinationPath, logger, fileSystem))
+                continue;
+
+            planned++;
+            created++;
+            onLink?.Invoke(destinationName, file);
+            VfsArtworkOwnership.Record(destinationDir, destinationPath, file, fileSystem);
         }
     }
 
@@ -95,6 +156,7 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
     /// <param name="onLink">Optional callback to record the created link for the VFS Browser blueprint.</param>
     /// <param name="skipExistenceCheck">If true, bypasses the filesystem check and writes the link directly.</param>
     /// <param name="onLinkCreated">Optional callback invoked with <c>true</c> for a hard link or <c>false</c> for a symbolic link when a link is created or verified.</param>
+    /// <param name="suppressEpisodeArtwork">When <c>true</c>, skip local episode artwork because Shoko or TMDB already has a usable thumbnail.</param>
     public void LinkEpisodeMetadata(
         string sourceFile,
         string sourceDir,
@@ -108,7 +170,8 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
         ref int created,
         Action<string, string?>? onLink = null,
         bool skipExistenceCheck = false,
-        Action<bool>? onLinkCreated = null
+        Action<bool>? onLinkCreated = null,
+        bool suppressEpisodeArtwork = false
     )
     {
         if (string.IsNullOrWhiteSpace(sourceDir) || !fileSystem.DirectoryExists(sourceDir))
@@ -132,13 +195,17 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
                 string suffix = name[originalBase.Length..];
                 if (requireLanguageCode && PlexConstants.LocalMediaAssets.SubtitleExtensions.Contains(Path.GetExtension(sidecarFile)) && !HasSubtitleLanguageCode(suffix))
                     continue;
+                if (suppressEpisodeArtwork && PlexConstants.LocalMediaAssets.Artwork.ContainsKey(Path.GetExtension(sidecarFile)))
+                    continue;
 
                 string destinationName = destinationBase + suffix;
-                if (VfsShared.TryCreateLink(sidecarFile, Path.Combine(destinationDir, destinationName), logger, fileSystem, skipExistenceCheck: skipExistenceCheck, onLinkCreated: onLinkCreated))
+                string destinationPath = Path.Combine(destinationDir, destinationName);
+                if (VfsShared.TryCreateLink(sidecarFile, destinationPath, logger, fileSystem, skipExistenceCheck: skipExistenceCheck, onLinkCreated: onLinkCreated))
                 {
                     planned++;
                     created++;
                     onLink?.Invoke(destinationName, sidecarFile);
+                    VfsArtworkOwnership.Record(destinationDir, destinationPath, sidecarFile, fileSystem);
                 }
                 else
                 {
@@ -168,6 +235,8 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
                 if (requireLanguageCode && !HasSubtitleLanguageCode(suffix))
                     continue;
             }
+            if (suppressEpisodeArtwork && PlexConstants.LocalMediaAssets.Artwork.ContainsKey(extension))
+                continue;
 
             var (mappedSuffix, priority) = PlexConstants.LocalMediaAssets.SubtitleExtensions.Contains(extension) ? RenameSubtitleSuffix(suffix, mappings) : (suffix, -1);
 
@@ -197,6 +266,7 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
                 planned++;
                 created++;
                 onLink?.Invoke(destinationName, source);
+                VfsArtworkOwnership.Record(destinationDir, Path.Combine(destinationDir, destinationName), source, fileSystem);
             }
             else
             {
@@ -206,6 +276,53 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
         }
 
         LinkAttachmentFolder(sourceDir, originalBase, destinationDir, destinationBase, dirCache, ref planned, ref skipped, errors, ref created, onLink, skipExistenceCheck, onLinkCreated);
+    }
+
+    /// <summary>Links only episode artwork sidecars, leaving subtitles, NFO files, and attachment folders unchanged.</summary>
+    /// <param name="sourceFile">Path to the original video file used for base name matching.</param>
+    /// <param name="sourceDir">The physical directory containing the sidecars.</param>
+    /// <param name="destinationBase">The new base filename in the VFS.</param>
+    /// <param name="destinationDir">The target VFS season directory.</param>
+    /// <param name="cache">Build-session cache for file enumeration results.</param>
+    /// <param name="planned">Reference to the planned links counter.</param>
+    /// <param name="created">Reference to the successful links created counter.</param>
+    /// <param name="onLink">Optional callback invoked with the destination artwork name.</param>
+    /// <param name="suppressEpisodeArtwork">When <c>true</c>, skip local episode artwork because Plex can receive a usable remote thumbnail.</param>
+    public void LinkEpisodeArtwork(
+        string sourceFile,
+        string sourceDir,
+        string destinationBase,
+        string destinationDir,
+        ConcurrentDictionary<string, Lazy<string[]>> cache,
+        ref int planned,
+        ref int created,
+        Action<string, string?>? onLink = null,
+        bool suppressEpisodeArtwork = false
+    )
+    {
+        if (suppressEpisodeArtwork || string.IsNullOrWhiteSpace(sourceDir) || !fileSystem.DirectoryExists(sourceDir))
+            return;
+
+        string originalBase = Path.GetFileNameWithoutExtension(sourceFile);
+        var candidates = cache.GetOrAdd(sourceDir, dir => new Lazy<string[]>(() => fileSystem.GetFilePaths(dir, s_episodeListingOptions))).Value;
+        foreach (var sidecarFile in candidates)
+        {
+            string name = Path.GetFileName(sidecarFile);
+            if (!name.StartsWith(originalBase, StringComparison.OrdinalIgnoreCase) || (name.Length > originalBase.Length && char.IsLetterOrDigit(name[originalBase.Length])))
+                continue;
+            if (!PlexConstants.LocalMediaAssets.Artwork.ContainsKey(Path.GetExtension(sidecarFile)))
+                continue;
+
+            string destinationName = destinationBase + name[originalBase.Length..];
+            string destinationPath = Path.Combine(destinationDir, destinationName);
+            if (!VfsShared.TryCreateLink(sidecarFile, destinationPath, logger, fileSystem))
+                continue;
+
+            planned++;
+            created++;
+            onLink?.Invoke(destinationName, sidecarFile);
+            VfsArtworkOwnership.Record(destinationDir, destinationPath, sidecarFile, fileSystem);
+        }
     }
 
     /// <summary>Links episode-level attachment directories into the VFS.</summary>
@@ -248,7 +365,7 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
 
         string destinationAttachDir = Path.Combine(destinationDir, destinationBase + "_attach");
         if (!Settings.Advanced.DisableVfsGeneration)
-            fileSystem.CreateDirectory(destinationAttachDir);
+            VfsArtworkOwnership.CreateOwnedDirectory(destinationDir, destinationAttachDir, fileSystem);
 
         foreach (var file in fileSystem.GetFilePaths(attachmentSourceDir, s_recursiveListingOptions))
         {
@@ -257,12 +374,13 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
             string? subDir = Path.GetDirectoryName(destinationFile);
 
             if (!Settings.Advanced.DisableVfsGeneration && !string.IsNullOrEmpty(subDir))
-                fileSystem.CreateDirectory(subDir);
+                VfsArtworkOwnership.CreateOwnedDirectory(destinationDir, subDir, fileSystem);
 
             if (VfsShared.TryCreateLink(file, destinationFile, logger, fileSystem, skipExistenceCheck: skipExistenceCheck, onLinkCreated: onLinkCreated))
             {
                 planned++;
                 created++;
+                VfsArtworkOwnership.Record(destinationDir, destinationFile, file, fileSystem);
                 onLink?.Invoke(Path.Combine(destinationBase + "_attach", relativePath), file);
             }
             else
@@ -327,9 +445,12 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
                     {
                         string destinationDir = string.IsNullOrEmpty(seasonFolder) ? Path.Combine(vfsSeriesPath, plexDirName) : Path.Combine(vfsSeriesPath, seasonFolder, plexDirName);
                         if (!Settings.Advanced.DisableVfsGeneration)
-                            fileSystem.CreateDirectory(destinationDir);
+                            VfsArtworkOwnership.CreateOwnedDirectory(vfsSeriesPath, destinationDir, fileSystem);
                         if (VfsShared.TryCreateLink(file, Path.Combine(destinationDir, Path.GetFileName(file)), logger, fileSystem, skipExistenceCheck: skipExistenceCheck, onLinkCreated: onLinkCreated))
+                        {
+                            VfsArtworkOwnership.Record(vfsSeriesPath, Path.Combine(destinationDir, Path.GetFileName(file)), file, fileSystem);
                             onLink?.Invoke(Path.GetDirectoryName(Path.GetDirectoryName(vfsSeriesPath))!, seasonFolder, Path.Combine(plexDirName, Path.GetFileName(file)), file);
+                        }
                     }
                 }
             }
@@ -363,9 +484,12 @@ public class VfsAssetLinker(IVideoService videoService, IFileSystem fileSystem, 
                     {
                         string vfsSeasonDir = Path.Combine(vfsSeriesPath, seasonFolder);
                         if (!Settings.Advanced.DisableVfsGeneration)
-                            fileSystem.CreateDirectory(vfsSeasonDir);
+                            VfsArtworkOwnership.CreateOwnedDirectory(vfsSeriesPath, vfsSeasonDir, fileSystem);
                         if (VfsShared.TryCreateLink(file, Path.Combine(vfsSeasonDir, destinationName), logger, fileSystem, skipExistenceCheck: skipExistenceCheck, onLinkCreated: onLinkCreated))
+                        {
+                            VfsArtworkOwnership.Record(vfsSeriesPath, Path.Combine(vfsSeasonDir, destinationName), file, fileSystem);
                             onLink?.Invoke(Path.GetDirectoryName(Path.GetDirectoryName(vfsSeriesPath))!, seasonFolder, destinationName, file);
+                        }
                     }
                 }
             }

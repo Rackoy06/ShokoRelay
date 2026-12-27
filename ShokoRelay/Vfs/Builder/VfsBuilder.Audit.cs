@@ -19,6 +19,7 @@ public partial class VfsBuilder
             return new VfsAuditResult(0, 0, 0, [], []);
         }
 
+        GroupMappingHelper.Warm(metadataService);
         logger.LogInformation("VFS Audit: Starting task...");
         var stopwatch = Stopwatch.StartNew();
 
@@ -83,7 +84,30 @@ public partial class VfsBuilder
                     {
                         try
                         {
-                            fileSystem.DeleteDirectory(seriesFolder, true);
+                            VfsArtworkOwnership.RemoveOwnedEntries(seriesFolder, fileSystem, logger);
+                            if (VfsSafeDelete.EnumerateEntriesWithoutFollowing(seriesFolder).Any())
+                            {
+                                errors.Add($"Preserved unowned content in orphaned folder {seriesFolder}");
+                                logger.LogWarning("VFS Audit: Preserving orphaned folder '{Path}' because it still contains unowned or ambiguous content", seriesFolder);
+                                return;
+                            }
+
+                            if (VfsSafeDelete.IsReparsePoint(seriesFolder))
+                                VfsSafeDelete.DeleteDirectoryTree(seriesFolder);
+                            else if (!VfsArtworkOwnership.TryDeleteOwnedEmptyDirectory(seriesFolder, fileSystem, logger))
+                            {
+                                errors.Add($"Preserved unowned empty folder {seriesFolder}");
+                                logger.LogWarning("VFS Audit: Preserving empty folder '{Path}' because Relay ownership could not be established", seriesFolder);
+                                return;
+                            }
+
+                            if (fileSystem.DirectoryExists(seriesFolder) || VfsSafeDelete.PathExistsWithoutFollowing(seriesFolder))
+                            {
+                                errors.Add($"Failed to delete orphaned folder {seriesFolder}");
+                                return;
+                            }
+
+                            VfsArtworkOwnership.ForgetLedgersUnderRoot(seriesFolder);
                             Interlocked.Increment(ref orphanedFolders);
                             Interlocked.Increment(ref orphanedSeriesFoldersRemoved);
                             removed.Add($"[Orphaned Series] {seriesFolder}");
@@ -106,10 +130,10 @@ public partial class VfsBuilder
                     else
                         Interlocked.Increment(ref tvSeriesChecked);
 
-                    IReadOnlyList<FileSystemEntry> filesToAudit;
+                    IEnumerable<string> filesToAudit;
                     try
                     {
-                        filesToAudit = fileSystem.GetFileEntries(seriesFolder, recursiveOptions, cancellationToken);
+                        filesToAudit = VfsSafeDelete.EnumerateFilesWithoutFollowing(seriesFolder);
                     }
                     catch (Exception exception)
                     {
@@ -117,31 +141,38 @@ public partial class VfsBuilder
                         return;
                     }
 
-                    foreach (var entry in filesToAudit)
+                    foreach (string file in filesToAudit)
                         try
                         {
-                            if (entry.IsSymbolicLink && entry.Stat == null)
+                            if (fileSystem.GetStat(file, followSymbolicLinks: false) is not SymbolicLinkStat)
+                                continue;
+                            if (fileSystem.GetFileStat(file) is not null)
+                                continue;
+
+                            if (!VfsArtworkOwnership.HasVerifiedOwnership(file, fileSystem))
                             {
-                                VfsShared.DeleteSymbolicLink(fileSystem, entry.Path);
-                                Interlocked.Increment(ref brokenLinks);
-                                if (isMovieRoot)
-                                    Interlocked.Increment(ref movieBrokenLinksRemoved);
-                                else
-                                    Interlocked.Increment(ref tvBrokenLinksRemoved);
-                                removed.Add($"[Broken Link] {entry.Path}");
+                                logger.LogWarning("VFS Audit: Preserving broken symlink '{Path}' because Relay ownership could not be established", file);
+                                continue;
                             }
+
+                            VfsShared.DeleteSymbolicLink(fileSystem, file);
+                            Interlocked.Increment(ref brokenLinks);
+                            if (isMovieRoot)
+                                Interlocked.Increment(ref movieBrokenLinksRemoved);
+                            else
+                                Interlocked.Increment(ref tvBrokenLinksRemoved);
+                            removed.Add($"[Broken Link] {file}");
                         }
                         catch (Exception exception)
                         {
-                            errors.Add($"Failed to process file {entry.Path}: {exception.Message}");
+                            errors.Add($"Failed to process file {file}: {exception.Message}");
                         }
 
                     foreach (var subDir in fileSystem.GetDirectoryPaths(seriesFolder, recursiveOptions, cancellationToken).OrderByDescending(dir => dir.Length))
                         try
                         {
-                            if (fileSystem.IsDirectoryEmpty(subDir))
+                            if (!VfsSafeDelete.IsReparsePoint(subDir) && fileSystem.IsDirectoryEmpty(subDir) && VfsArtworkOwnership.TryDeleteOwnedEmptyDirectory(subDir, fileSystem, logger))
                             {
-                                fileSystem.DeleteDirectory(subDir, false);
                                 Interlocked.Increment(ref orphanedFolders);
                                 Interlocked.Increment(ref emptySubfoldersRemoved);
                                 removed.Add($"[Empty Folder] {subDir}");

@@ -177,8 +177,14 @@ public class MetadataController(
                 {
                     metadata = mapper.MapSeries(context);
                     // Force remote URLs for Fix Match UI to bypass browser Mixed Content blocks
-                    metadata["thumb"] = context.Series.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, forceRemote: true)
-                        ?? context.TmdbMovie?.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, forceRemote: true);
+                    bool preferShokoGroupMetadata = context.MappedGroup != null;
+                    metadata["thumb"] = preferShokoGroupMetadata
+                        ? MetadataPriority.GetPreferredImage(context.MappedGroup, ImageEntityType.Primary) is { } groupPoster
+                            ? ImageHelper.GetImageUrl(groupPoster, forceRemote: true)
+                            : context.Series.GetShokoPreferredOrAvailableImageUrl(ImageEntityType.Primary, forceRemote: true)
+                                ?? context.TmdbMovie?.GetShokoPreferredOrAvailableImageUrl(ImageEntityType.Primary, forceRemote: true)
+                        : context.Series.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, forceRemote: true)
+                            ?? context.TmdbMovie?.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, forceRemote: true);
 
                     if (includeChildren)
                     {
@@ -200,7 +206,10 @@ public class MetadataController(
             var tmdbMovie = episode.GetLinkedMovies(MetadataSource.TMDB)?.FirstOrDefault() ?? movieContext.TmdbMovie;
             var movieMetadata = mapper.MapMovie(episode, movieContext, tmdbMovie);
             // Force remote URLs for Fix Match UI to bypass browser Mixed Content blocks
-            movieMetadata["thumb"] = (episode.EpisodeNumber > 1 && tmdbMovie != null ? tmdbMovie.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, true) : null)
+            bool hasPreferredShokoPoster = MetadataPriority.GetPreferredImage(series, ImageEntityType.Primary) != null || MetadataPriority.GetPreferredImage(tmdbMovie, ImageEntityType.Primary) != null;
+            movieMetadata["thumb"] = (
+                !hasPreferredShokoPoster && episode.EpisodeNumber > 1 && tmdbMovie != null ? tmdbMovie.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, true) : null
+            )
                 ?? series.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, true)
                 ?? tmdbMovie?.GetPreferredImageUrl(ImageEntityType.Primary, Settings.TmdbImageLanguage, true);
             movieMetadata["score"] = 100;
@@ -570,6 +579,7 @@ public class MetadataController(
         // Handle Episode Groups (One Shoko ID mapped to multiple TMDB IDs, bypassed when custom VFS overrides or Shoko ordering dictate coordinates)
         if (
             EnforceTmdbNumbering
+            && !GroupMappingHelper.IsMappedSeries(context.Series, MetadataService)
             && context.ShokoOrdering == null
             && mapping.Episodes.Count == 1
             && !OverrideHelper.HasCustomCoords(episode, MetadataService)

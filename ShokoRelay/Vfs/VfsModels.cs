@@ -148,6 +148,9 @@ public sealed class VfsBuildSession(IVideoService? videoService = null)
     /// <summary>Pre-resolved TMDB episode numbering enforcement flag for this build session.</summary>
     public bool EnforceTmdb { get; } = EnforceTmdbNumbering;
 
+    /// <summary>Pre-resolved flag indicating whether multiple Shoko series should be consolidated into one VFS show.</summary>
+    public bool MergeSeries { get; } = MergeSeriesForVfs;
+
     /// <summary>Pre-resolved standard VFS root folder name.</summary>
     public string RootFolderName { get; } = VfsShared.ResolveRootFolderName();
 

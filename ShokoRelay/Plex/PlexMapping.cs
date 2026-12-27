@@ -58,21 +58,28 @@ public static class PlexMapping
         if (episode == null)
             return new PlexCoords { Season = PlexConstants.SeasonStandard, Episode = 1 };
 
+        PlexCoords Finish(PlexCoords coords) => GroupMappingHelper.RemapCoordinates(episode, coords, metadataService);
+
         // Fast path: Check for explicit manual VFS coordinate overrides (e.g. placing movies as specials)
         if (episode is IShokoEpisode { Series: { AnidbAnimeID: > 0 } shokoSeries })
         {
             var custom = OverrideHelper.GetCustomCoords(shokoSeries.AnidbAnimeID, episode.Type, episode.EpisodeNumber, metadataService);
             if (custom.HasValue)
-                return new PlexCoords { Season = custom.Value.Season, Episode = custom.Value.Episode };
+                return Finish(new PlexCoords { Season = custom.Value.Season, Episode = custom.Value.Episode });
         }
 
         if (shokoOrderingLookup != null && shokoOrderingLookup.TryGetValue(episode.ID, out var shokoLookupCoords))
-            return new PlexCoords { Season = shokoLookupCoords.Season, Episode = shokoLookupCoords.Episode };
+            return Finish(new PlexCoords { Season = shokoLookupCoords.Season, Episode = shokoLookupCoords.Episode });
 
         if (episode is IShokoEpisode { PreferredOrdering: { IsDefault: false, SeasonNumber: { } shokoSeason } shokoPlace })
-            return new PlexCoords { Season = shokoSeason, Episode = shokoPlace.EpisodeNumber };
+            return Finish(new PlexCoords { Season = shokoSeason, Episode = shokoPlace.EpisodeNumber });
 
-        if (EnforceTmdbNumbering && episode is IShokoEpisode shokoEpisode && shokoEpisode.GetLinkedEpisodes(MetadataSource.TMDB) is { Count: > 0 } rawTmdbEpisodes)
+        if (
+            EnforceTmdbNumbering
+            && !GroupMappingHelper.ShouldBypassTmdbNumbering(episode, metadataService)
+            && episode is IShokoEpisode shokoEpisode
+            && shokoEpisode.GetLinkedEpisodes(MetadataSource.TMDB) is { Count: > 0 } rawTmdbEpisodes
+        )
         {
             // Fast path: resolve coordinates from the pre-indexed alternate ordering table
             if (tmdbOrderingLookup != null)
@@ -89,17 +96,19 @@ public static class PlexMapping
                     var (firstSeason, firstEpisode) = ordered[0].Coords;
                     var (lastSeason, lastEpisode) = ordered[^1].Coords;
                     int? endEpisode = ordered.Count > 1 && lastSeason == firstSeason ? lastEpisode : null;
-                    return new PlexCoords
-                    {
-                        Season = firstSeason,
-                        Episode = firstEpisode,
-                        EndEpisode = endEpisode,
-                    };
+                    return Finish(
+                        new PlexCoords
+                        {
+                            Season = firstSeason,
+                            Episode = firstEpisode,
+                            EndEpisode = endEpisode,
+                        }
+                    );
                 }
             }
 
             if (ResolveTmdbCoordinates(rawTmdbEpisodes, seriesPreferredOrderingId) is { } resolvedTmdbCoords)
-                return resolvedTmdbCoords;
+                return Finish(resolvedTmdbCoords);
         }
 
         // Resolve season coordinate, falling back to Plex extra season constants for non-standard episodes
@@ -112,7 +121,7 @@ public static class PlexMapping
             _ => episode.SeasonNumber ?? (episode.Type == EpisodeType.Special ? PlexConstants.SeasonSpecials : PlexConstants.SeasonStandard),
         };
 
-        return new PlexCoords { Season = seasonNum, Episode = episode.EpisodeNumber };
+        return Finish(new PlexCoords { Season = seasonNum, Episode = episode.EpisodeNumber });
     }
 
     #endregion

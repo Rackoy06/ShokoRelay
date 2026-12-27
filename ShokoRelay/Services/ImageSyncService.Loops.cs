@@ -381,7 +381,7 @@ public partial class ImageSyncService
         IProgress<decimal>? progress = null
     )
     {
-        bool syncSeasonPosters = EnforceTmdbNumbering;
+        bool syncSeasonPosters = EnforceTmdbNumbering || UseShokoGroupStructure;
         var existingSeasonPosterIds = new HashSet<MetadataGuid>();
         var seriesWithExistingSeasonPosters = new HashSet<int>();
         if (syncSeasonPosters)
@@ -411,6 +411,24 @@ public partial class ImageSyncService
                     foreach (var linkedShokoSeries in orderingSeason.Series.ShokoSeries)
                         seriesWithExistingSeasonPosters.Add(OverrideHelper.GetPrimary(linkedShokoSeries.LocalID, metadataService));
             }
+
+            if (UseShokoGroupStructure)
+            {
+                var mappedSeasonPosterXrefs = imageManager.GetAllImageCrossReferences(
+                    new ImageCrossReferenceFilteringOptions
+                    {
+                        ImageType = ImageEntityType.Primary,
+                        XrefSource = ServiceRegistration.RelaySource,
+                        EntityType = MetadataEntityType.Season,
+                    }
+                );
+                foreach (var xref in mappedSeasonPosterXrefs)
+                {
+                    existingSeasonPosterIds.Add(xref.EntityID);
+                    if (metadataService.GetSeason(xref.EntityID)?.Series.ShokoSeries.FirstOrDefault() is { } seasonSeries)
+                        seriesWithExistingSeasonPosters.Add(OverrideHelper.GetPrimary(seasonSeries.LocalID, metadataService));
+                }
+            }
         }
 
         var itemProgress = progress.Throttle().ForItems(allSeries.Count);
@@ -421,29 +439,33 @@ public partial class ImageSyncService
             {
                 try
                 {
-                    if (OverrideHelper.GetPrimary(series.LocalID, metadataService) != series.LocalID)
+                    int primaryId = OverrideHelper.GetPrimary(series.LocalID, metadataService);
+                    bool mappedMember = GroupMappingHelper.IsMappedSeries(series, metadataService);
+                    var role = ImageSyncPolicy.ClassifySeries(series.LocalID, primaryId, mappedMember);
+                    if (!ImageSyncPolicy.ShouldSyncSeriesArtwork(role))
                     {
-                        foreach (var config in s_seriesImageConfigs)
-                            if (
-                                series
-                                    .GetImageCrossReferences(
-                                        new ImageCrossReferenceFilteringOptions
-                                        {
-                                            ImageType = config.Type,
-                                            XrefSource = ServiceRegistration.RelaySource,
-                                            LinkedEntityImages = false,
-                                        }
-                                    )
-                                    .Count > 0
-                            )
-                            {
-                                int purgedCount = await PurgeEntityImagesAsync(series, config.Type, ServiceRegistration.RelaySource, token).ConfigureAwait(false);
-                                addStats(ImageSyncCategory.SeriesArt, false, false, false, false, purgedCount);
-                            }
+                        if (ImageSyncPolicy.ShouldPurgeSecondarySeriesArtwork(role))
+                            foreach (var config in s_seriesImageConfigs)
+                                if (
+                                    series
+                                        .GetImageCrossReferences(
+                                            new ImageCrossReferenceFilteringOptions
+                                            {
+                                                ImageType = config.Type,
+                                                XrefSource = ServiceRegistration.RelaySource,
+                                                LinkedEntityImages = false,
+                                            }
+                                        )
+                                        .Count > 0
+                                )
+                                {
+                                    int purgedCount = await PurgeEntityImagesAsync(series, config.Type, ServiceRegistration.RelaySource, token).ConfigureAwait(false);
+                                    addStats(ImageSyncCategory.SeriesArt, false, false, false, false, purgedCount);
+                                }
                         return;
                     }
 
-                    var candidateFiles = VfsShared.ResolveSeriesVfsPaths(series, metadataService).SelectMany(path => fileSystem.GetFilePaths(path, s_artworkListingOptions, token)).ToList();
+                    var candidateFiles = CollectSeriesArtworkCandidates(series, token);
 
                     foreach (var config in s_seriesImageConfigs)
                     {
@@ -471,7 +493,7 @@ public partial class ImageSyncService
                         addStats(ImageSyncCategory.SeriesArt, fileExists, wasUploaded, wasSkipped, hasError, purgedCount);
                     }
 
-                    // Sync local season posters for default TMDB seasons, custom Shoko orderings, and alternate TMDB orderings
+                    // Sync local season posters for default TMDB seasons, custom Shoko orderings, alternate TMDB orderings, and Shoko group seasons
                     if (!syncSeasonPosters)
                         return;
 
@@ -485,8 +507,76 @@ public partial class ImageSyncService
                             localSeasonPosters[seasonNumber] = file;
                     }
 
+                    if (GroupMappingHelper.IsMappedSeries(series, metadataService))
+                        AddMappedMemberSeasonPosters(series, localSeasonPosters, token);
+
                     if (localSeasonPosters.Count == 0 && !seriesWithExistingSeasonPosters.Contains(series.LocalID))
                         return;
+
+                    if (GroupMappingHelper.IsMappedSeries(series, metadataService))
+                    {
+                        foreach (var (seasonNumber, seasonPosterPath) in localSeasonPosters.OrderBy(static entry => entry.Key))
+                        {
+                            if (GroupMappingHelper.TryGetSeriesForSeason(series, seasonNumber, metadataService) is not { } memberSeries)
+                                continue;
+                            if (ImageSyncPolicy.ResolveMappedMemberSeason(memberSeries) is not { } memberSeason)
+                            {
+                                logger.LogDebug(
+                                    "ImageSyncService: Mapped member {SeriesId} has no Shoko season entity for {Season}; leaving the local season poster in the VFS only",
+                                    memberSeries.LocalID,
+                                    PlexMapping.GetSeasonFolder(seasonNumber)
+                                );
+                                continue;
+                            }
+
+                            string seasonLabel = PlexMapping.GetSeasonFolder(seasonNumber);
+                            string memberTitle = memberSeries.GetDisplayTitle() ?? memberSeries.LocalID.ToString();
+                            var (fileExists, wasUploaded, wasSkipped, hasError, purgedCount) = await ProcessLocalAssetAsync(
+                                    seasonPosterPath,
+                                    memberSeason,
+                                    ImageEntityType.Primary,
+                                    "season poster",
+                                    $"{memberTitle} [{memberSeries.LocalID}] - {seasonLabel}",
+                                    $"[Local Season Poster] {memberTitle} - {seasonLabel}",
+                                    uploadedBag,
+                                    errorsBag,
+                                    token
+                                )
+                                .ConfigureAwait(false);
+
+                            addStats(ImageSyncCategory.SeasonPoster, fileExists, wasUploaded, wasSkipped, hasError, purgedCount);
+                            await DetachMisplacedMappedSeasonPosterAsync(memberSeries, seasonPosterPath, candidateFiles, token).ConfigureAwait(false);
+                        }
+
+                        foreach (int memberId in OverrideHelper.GetGroup(series.LocalID, metadataService))
+                        {
+                            if (metadataService.GetShokoSeriesByID(memberId) is not { } memberSeries)
+                                continue;
+                            if (ImageSyncPolicy.ResolveMappedMemberSeason(memberSeries) is not { } memberSeason)
+                                continue;
+                            if (GroupMappingHelper.TryGetSeasonNumber(memberSeries, metadataService) is not int memberSeasonNumber)
+                                continue;
+                            if (localSeasonPosters.ContainsKey(memberSeasonNumber) || !existingSeasonPosterIds.Contains(memberSeason.ID))
+                                continue;
+
+                            string seasonLabel = PlexMapping.GetSeasonFolder(memberSeasonNumber);
+                            string memberTitle = memberSeries.GetDisplayTitle() ?? memberSeries.LocalID.ToString();
+                            var (_, _, _, _, purgedCount) = await ProcessLocalAssetAsync(
+                                    null,
+                                    memberSeason,
+                                    ImageEntityType.Primary,
+                                    "season poster",
+                                    $"{memberTitle} [{memberSeries.LocalID}] - {seasonLabel}",
+                                    null,
+                                    uploadedBag,
+                                    errorsBag,
+                                    token
+                                )
+                                .ConfigureAwait(false);
+                            addStats(ImageSyncCategory.SeasonPoster, false, false, false, false, purgedCount);
+                        }
+                        return;
+                    }
 
                     IOrdering? activeOrdering = MapHelper.GetPreferredShokoOrdering(series)
                         ?? (series.GetLinkedSeries(MetadataSource.TMDB)?.FirstOrDefault()?.PreferredOrdering is { IsDefault: false } tmdbOrdering ? tmdbOrdering : null);
@@ -537,6 +627,58 @@ public partial class ImageSyncService
                 }
             })
             .ConfigureAwait(false);
+    }
+
+    /// <summary>Collects local series artwork from VFS folders and the original physical media directories.</summary>
+    /// <param name="series">The series whose artwork should be discovered.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>Distinct artwork file paths.</returns>
+    private List<string> CollectSeriesArtworkCandidates(IShokoSeries series, CancellationToken cancellationToken)
+    {
+        var files = new HashSet<string>(VfsShared.PathComparer);
+        foreach (string vfsPath in VfsShared.ResolveSeriesVfsPaths(series, metadataService))
+        foreach (string file in fileSystem.GetFilePaths(vfsPath, s_artworkListingOptions, cancellationToken))
+            files.Add(file);
+
+        var fileData = MapHelper.GetConsolidatedSeriesFileData(series, metadataService);
+        foreach (var mapping in fileData.Mappings)
+        {
+            foreach (var videoFile in mapping.Video.Files ?? [])
+            {
+                string? sourceDir = Path.GetDirectoryName(videoFile.Path);
+                if (string.IsNullOrWhiteSpace(sourceDir) || !fileSystem.DirectoryExists(sourceDir))
+                    continue;
+                foreach (string file in fileSystem.GetFilePaths(sourceDir, s_artworkListingOptions, cancellationToken))
+                    files.Add(file);
+                if (VfsHelper.TryGetSeasonParentDirectory(sourceDir, string.Empty, out string parentDir) && fileSystem.DirectoryExists(parentDir))
+                    foreach (string file in fileSystem.GetFilePaths(parentDir, s_artworkListingOptions, cancellationToken))
+                        files.Add(file);
+            }
+        }
+
+        return [.. files];
+    }
+
+    /// <summary>Adds mapped member posters as season-poster candidates when VFS no longer exposes SeasonNN names.</summary>
+    /// <param name="series">The mapped primary series.</param>
+    /// <param name="localSeasonPosters">The season poster map to update.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    private void AddMappedMemberSeasonPosters(IShokoSeries series, Dictionary<int, string> localSeasonPosters, CancellationToken cancellationToken)
+    {
+        foreach (int seasonNumber in MapHelper.GetConsolidatedSeriesFileData(series, metadataService).Seasons.Where(season => season > 0))
+        {
+            if (localSeasonPosters.ContainsKey(seasonNumber) || GroupMappingHelper.TryGetSeriesForSeason(series, seasonNumber, metadataService) is not { } memberSeries)
+                continue;
+
+            string? memberPoster = CollectSeriesArtworkCandidates(memberSeries, cancellationToken)
+                .Select(file => new { File = file, Index = Array.FindIndex(LocalArtworkPolicy.PosterNames, name => Path.GetFileNameWithoutExtension(file).Equals(name, StringComparison.OrdinalIgnoreCase)) })
+                .Where(item => item.Index >= 0)
+                .OrderBy(item => item.Index)
+                .Select(item => item.File)
+                .FirstOrDefault();
+            if (memberPoster != null)
+                localSeasonPosters[seasonNumber] = memberPoster;
+        }
     }
 
     #endregion
