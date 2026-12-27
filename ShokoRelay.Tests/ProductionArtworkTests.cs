@@ -163,11 +163,13 @@ public class ProductionArtworkTests
     [Fact]
     public void ArtworkFolderSelection_DoesNotFallBackToAnUnrelatedFolder()
     {
-        string[] paths = [@"D:\lib\!ShokoRelayMovieVFS\99", @"D:\lib\!ShokoRelayVFS\42"];
-        Assert.Equal(@"D:\lib\!ShokoRelayVFS\42", VfsArtworkFolders.ResolveTvFolder(paths, 42, "!ShokoRelayVFS"));
-        Assert.Equal(@"D:\lib\!ShokoRelayMovieVFS\99", VfsArtworkFolders.ResolveMovieFolder(paths, "99", "!ShokoRelayMovieVFS"));
-        Assert.Null(VfsArtworkFolders.ResolveMappingFolder([@"D:\lib\!ShokoRelayMovieVFS\99"], 42, "99", "!ShokoRelayVFS", "!ShokoRelayMovieVFS", preferMovieFolder: false));
-        Assert.Equal(@"D:\lib\!ShokoRelayMovieVFS\99", VfsArtworkFolders.ResolveMappingFolder(paths, 42, "99", "!ShokoRelayVFS", "!ShokoRelayMovieVFS", preferMovieFolder: true));
+        string movieFolder = Path.Combine("lib", "!ShokoRelayMovieVFS", "99");
+        string tvFolder = Path.Combine("lib", "!ShokoRelayVFS", "42");
+        string[] paths = [movieFolder, tvFolder];
+        Assert.Equal(tvFolder, VfsArtworkFolders.ResolveTvFolder(paths, 42, "!ShokoRelayVFS"));
+        Assert.Equal(movieFolder, VfsArtworkFolders.ResolveMovieFolder(paths, "99", "!ShokoRelayMovieVFS"));
+        Assert.Null(VfsArtworkFolders.ResolveMappingFolder([movieFolder], 42, "99", "!ShokoRelayVFS", "!ShokoRelayMovieVFS", preferMovieFolder: false));
+        Assert.Equal(movieFolder, VfsArtworkFolders.ResolveMappingFolder(paths, 42, "99", "!ShokoRelayVFS", "!ShokoRelayMovieVFS", preferMovieFolder: true));
     }
 
     [Fact]

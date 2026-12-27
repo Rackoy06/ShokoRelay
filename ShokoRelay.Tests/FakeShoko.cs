@@ -105,7 +105,7 @@ internal sealed class FakeCrossReference : IImageCrossReference
     public int Ordering => 0;
     public Guid ImageID => Image.ID;
     public Guid PrimaryImageID { get; set; }
-    public MetadataGuid EntityID => default;
+    public MetadataGuid EntityID => Entity is FakeImageEntity fake ? fake.ID : new(MetadataSource.Shoko, MetadataEntityType.Series, "0");
     public DateOnly? EntityReleasedAt => null;
     public int? EntityEpisodeNumber => null;
     public int? EntitySeasonNumber => null;
