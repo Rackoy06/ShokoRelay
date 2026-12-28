@@ -8,6 +8,8 @@
 
 <!-- prettier-ignore-end -->
 
+This is an independently maintained fork of Shoko Relay, originally created by natyusha, with additional features and improvements by Rackoy.
+
 This is a plugin for [Shoko](https://shokoanime.com/) that acts as a [Custom Metadata Provider](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384) for Plex. It is a successor to the [ShokoRelay.bundle](https://github.com/natyusha/ShokoRelay.bundle) legacy agent/scanner and mirrors all of its functionality (including the automation scripts). Scanning is much faster and there are many new features included as well. Just like the old bundle this is intended to work with series of all types within a single "TV Shows" library but separate movie library support is included as well. All you need to get started is a populated [Shoko Server](https://shokoanime.com/downloads/shoko-server) (_version 6.0.1_) and [Plex Media Server](https://www.plex.tv/media-server-downloads/). This build targets `Shoko.Abstractions` 6.0.1. Shoko Server 6.0.0 and 5.x are not supported. Later 6.0.x servers may load a 6.0.1 plugin, but that has not been verified for this release.
 
 Due to the lack of a custom scanner this plugin leverages a VFS (Virtual File System) to ensure that varied folder structures are supported. This means that your anime can be organised with whatever file or folder structure you want. There is one caveat though. A folder cannot contain more than one AniDB series at a time if you want it to fully support every single type of [local media asset](https://support.plex.tv/articles/200220717-local-media-assets-tv-shows/) (posters, theme songs, etc.). The VFS will be automatically updated when any file changes are detected by Shoko.
